@@ -17,6 +17,11 @@ spring:
         default_schema: app
         jdbc:
           time_zone: UTC
+  servlet:
+    multipart:
+      max-file-size: 25MB
+      max-request-size: 26MB
+      file-size-threshold: 64KB
 server:
   port: ${SERVER_PORT:8080}
   shutdown: graceful
@@ -43,6 +48,9 @@ logging:
 documind:
   ai-service:
     url: ${AI_SERVICE_URL:http://localhost:8000}
+  storage:
+    root-path: ${DOCUMENT_STORAGE_PATH:/var/lib/documind/uploads}
+    max-file-bytes: ${DOCUMENT_MAX_FILE_BYTES:26214400}
   auth:
     jwt:
       secret: ${JWT_SECRET}

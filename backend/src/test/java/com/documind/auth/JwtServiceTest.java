@@ -22,6 +22,7 @@ import javax.crypto.spec.SecretKeySpec;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
 import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
 import org.springframework.security.oauth2.jwt.JwsHeader;
 import org.springframework.security.oauth2.jwt.Jwt;
@@ -30,6 +31,9 @@ import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.JwtEncoder;
 import org.springframework.security.oauth2.jwt.JwtEncoderParameters;
 import org.springframework.security.oauth2.jwt.JwtException;
+import org.springframework.security.oauth2.jwt.JwtIssuerValidator;
+import org.springframework.security.oauth2.jwt.JwtTimestampValidator;
+import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.security.oauth2.jwt.NimbusJwtEncoder;
 import com.nimbusds.jose.jwk.source.ImmutableSecret;
 
@@ -100,10 +104,16 @@ class JwtServiceTest {
     @Test
     void issuesAndValidatesHs256AccessTokenWithExpectedClaims() throws Exception {
         AuthProperties props = propsWithSecret(randomSecret(32));
-        JwtConfig config = new JwtConfig();
         SecretKey key = new SecretKeySpec(props.jwt().decodedSecret(), "HmacSHA256");
         JwtEncoder encoder = new NimbusJwtEncoder(new ImmutableSecret<>(key));
-        JwtDecoder decoder = invokeDecoder(config, key, props);
+        // Validate against the same FIXED_CLOCK used to issue the token so this test is deterministic.
+        JwtTimestampValidator timestampValidator = new JwtTimestampValidator(props.jwt().clockSkew());
+        timestampValidator.setClock(FIXED_CLOCK);
+        NimbusJwtDecoder decoder = NimbusJwtDecoder.withSecretKey(key)
+                .macAlgorithm(MacAlgorithm.HS256)
+                .build();
+        decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(
+                timestampValidator, new JwtIssuerValidator(props.jwt().issuer())));
         JwtService service = new JwtService(encoder, props, FIXED_CLOCK);
 
         UUID userId = UUID.randomUUID();
@@ -115,6 +125,7 @@ class JwtServiceTest {
         assertThat(decoded.getAudience()).containsExactly("documind-web");
         assertThat(decoded.getClaimAsString("role")).isEqualTo("USER");
         assertThat(decoded.getId()).isNotBlank();
+        assertThat(decoded.getIssuedAt()).isEqualTo(NOW);
         assertThat(decoded.getExpiresAt()).isEqualTo(NOW.plus(Duration.ofMinutes(15)));
     }
 

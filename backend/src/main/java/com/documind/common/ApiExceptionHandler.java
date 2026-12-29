@@ -4,6 +4,13 @@ import com.documind.auth.AccountDisabledException;
 import com.documind.auth.EmailAlreadyExistsException;
 import com.documind.auth.InvalidCredentialsException;
 import com.documind.auth.InvalidTokenException;
+import com.documind.collection.CollectionAlreadyExistsException;
+import com.documind.collection.CollectionNotFoundException;
+import com.documind.document.DocumentNotFoundException;
+import com.documind.document.DocumentTooLargeException;
+import com.documind.document.DuplicateDocumentException;
+import com.documind.document.StorageException;
+import com.documind.document.UnsupportedDocumentException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -22,6 +29,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.context.request.WebRequest;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 
 /** All errors leave the API as RFC 9457 problem details, without internal information. */
@@ -59,6 +67,53 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     @ExceptionHandler(InvalidInputException.class)
     ResponseEntity<ProblemDetail> invalidInput(InvalidInputException ex) {
         return problem(HttpStatus.BAD_REQUEST, "Invalid request", ex.getMessage());
+    }
+
+    @ExceptionHandler(CollectionNotFoundException.class)
+    ResponseEntity<ProblemDetail> collectionNotFound(CollectionNotFoundException ex) {
+        return problem(HttpStatus.NOT_FOUND, "Collection not found", ex.getMessage());
+    }
+
+    @ExceptionHandler(CollectionAlreadyExistsException.class)
+    ResponseEntity<ProblemDetail> collectionConflict(CollectionAlreadyExistsException ex) {
+        return problem(HttpStatus.CONFLICT, "Collection already exists", ex.getMessage());
+    }
+
+    @ExceptionHandler(DocumentNotFoundException.class)
+    ResponseEntity<ProblemDetail> documentNotFound(DocumentNotFoundException ex) {
+        return problem(HttpStatus.NOT_FOUND, "Document not found", ex.getMessage());
+    }
+
+    @ExceptionHandler(DuplicateDocumentException.class)
+    ResponseEntity<ProblemDetail> duplicateDocument(DuplicateDocumentException ex) {
+        return problem(HttpStatus.CONFLICT, "Duplicate document", ex.getMessage());
+    }
+
+    @ExceptionHandler(DocumentTooLargeException.class)
+    ResponseEntity<ProblemDetail> documentTooLarge(DocumentTooLargeException ex) {
+        return problem(HttpStatus.CONTENT_TOO_LARGE, "File too large", ex.getMessage());
+    }
+
+    @Override
+    protected ResponseEntity<Object> handleMaxUploadSizeExceededException(
+            MaxUploadSizeExceededException ex, HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        ProblemDetail body = ProblemDetail.forStatusAndDetail(
+                HttpStatus.CONTENT_TOO_LARGE, "File exceeds the maximum allowed size of 25 MiB.");
+        body.setTitle("File too large");
+        return ResponseEntity.status(HttpStatus.CONTENT_TOO_LARGE)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(body);
+    }
+
+    @ExceptionHandler(UnsupportedDocumentException.class)
+    ResponseEntity<ProblemDetail> unsupportedDocument(UnsupportedDocumentException ex) {
+        return problem(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "Unsupported document", ex.getMessage());
+    }
+
+    @ExceptionHandler(StorageException.class)
+    ResponseEntity<ProblemDetail> storageError(StorageException ex) {
+        log.error("Storage error", ex);
+        return problem(HttpStatus.INTERNAL_SERVER_ERROR, "Storage error", "A document storage error occurred.");
     }
 
     @ExceptionHandler(EmailAlreadyExistsException.class)
