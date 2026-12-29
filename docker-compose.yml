@@ -1,0 +1,75 @@
+name: documind
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg18
+    environment:
+      POSTGRES_DB: documind
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?run scripts/setup.ps1}
+      DB_MIGRATOR_PASSWORD: ${DB_MIGRATOR_PASSWORD:?run scripts/setup.ps1}
+      DB_BACKEND_PASSWORD: ${DB_BACKEND_PASSWORD:?run scripts/setup.ps1}
+      DB_AI_PASSWORD: ${DB_AI_PASSWORD:?run scripts/setup.ps1}
+    ports: ["127.0.0.1:${POSTGRES_PORT:-5432}:5432"]
+    volumes:
+      # PostgreSQL 18 images expect the volume here, not at .../data
+      - pgdata:/var/lib/postgresql
+      - ./infrastructure/docker/postgres/init-roles.sh:/docker-entrypoint-initdb.d/01-init-roles.sh:ro
+    healthcheck:
+      # -h forces TCP, so the temporary init server is not reported healthy
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d documind"]
+      interval: 5s
+      retries: 20
+    networks: [data, edge]
+
+  flyway:
+    image: flyway/flyway:12-alpine
+    command: -connectRetries=10 migrate
+    environment:
+      FLYWAY_URL: jdbc:postgresql://postgres:5432/documind
+      FLYWAY_USER: documind_migrator
+      FLYWAY_PASSWORD: ${DB_MIGRATOR_PASSWORD:?run scripts/setup.ps1}
+      FLYWAY_SCHEMAS: flyway,app,ai
+      FLYWAY_DEFAULT_SCHEMA: flyway
+    volumes: ["./database/migrations:/flyway/sql:ro"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [data]
+
+  ai-service:
+    build: ./ai-service
+    # No published ports: reachable only from the backend.
+    environment:
+      DB_HOST: postgres
+      DB_PASSWORD: ${DB_AI_PASSWORD:?run scripts/setup.ps1}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      flyway: { condition: service_completed_successfully }
+    networks: [data, ai]
+
+  backend:
+    build: ./backend
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/documind
+      DB_PASSWORD: ${DB_BACKEND_PASSWORD:?run scripts/setup.ps1}
+      AI_SERVICE_URL: http://ai-service:8000
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports: ["127.0.0.1:${BACKEND_PORT:-8080}:8080"]
+    depends_on:
+      flyway: { condition: service_completed_successfully }
+    networks: [data, ai, edge]
+
+  frontend:
+    build: ./frontend
+    ports: ["127.0.0.1:${FRONTEND_PORT:-5173}:80"]
+    depends_on: [backend]
+    networks: [edge]
+
+networks:
+  edge: {}
+  data: {}
+  # Not internal: the AI service needs outbound access for model and LLM calls in later phases.
+  ai: {}
+
+volumes:
+  pgdata: {}
