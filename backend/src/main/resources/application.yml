@@ -8,9 +8,19 @@ spring:
     hikari:
       connection-timeout: 3000
       maximum-pool-size: 10
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        default_schema: app
+        jdbc:
+          time_zone: UTC
 server:
   port: ${SERVER_PORT:8080}
   shutdown: graceful
+  forward-headers-strategy: framework
 management:
   endpoints:
     web:
@@ -33,3 +43,17 @@ logging:
 documind:
   ai-service:
     url: ${AI_SERVICE_URL:http://localhost:8000}
+  auth:
+    jwt:
+      secret: ${JWT_SECRET}
+      issuer: ${JWT_ISSUER:documind-api}
+      audience: ${JWT_AUDIENCE:documind-web}
+      access-token-ttl: ${JWT_ACCESS_TTL:15m}
+      clock-skew: 30s
+    cookie:
+      name: documind_refresh
+      path: /api/v1/auth
+      secure: ${AUTH_COOKIE_SECURE:true}
+      same-site: Lax
+      refresh-token-ttl: ${REFRESH_TOKEN_TTL:7d}
+    allowed-origins: ${AUTH_ALLOWED_ORIGINS:http://127.0.0.1:5173,http://localhost:5173}

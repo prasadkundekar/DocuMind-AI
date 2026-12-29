@@ -11,7 +11,7 @@ Get-ChildItem -Recurse -Filter *.ps1 | Unblock-File
 Open http://127.0.0.1:5173. Stop with `.\scripts\stop.ps1`.
 
 ## Develop one service on the host
-Also install Python 3.12, Node 24 (22.12+ works), JDK 21 and Maven 3.9+. Start the database first:
+Also install Python 3.12, Node 24 (22.22.2+ works; `jsdom@31` warns on older 22.x), JDK 21 and Maven 3.9+. Start the database first:
 `docker compose up -d postgres; docker compose up flyway`. Read passwords from `.env`.
 
 | Service | Commands (from its folder) |
@@ -27,6 +27,11 @@ Stop the matching containers first to free ports.
 | Variable | Used by | Default |
 |---|---|---|
 | POSTGRES_SUPERUSER_PASSWORD, DB_MIGRATOR_PASSWORD, DB_BACKEND_PASSWORD, DB_AI_PASSWORD | Compose | generated |
+| JWT_SECRET | backend | generated (Base64 32-byte key, ≥256 bits required) |
+| JWT_ISSUER, JWT_AUDIENCE, JWT_ACCESS_TTL | backend | documind-api, documind-web, 15m |
+| REFRESH_TOKEN_TTL | backend | 7d |
+| AUTH_COOKIE_SECURE | backend | true (Compose `.env.example` sets false for local HTTP) |
+| AUTH_ALLOWED_ORIGINS | backend | http://127.0.0.1:5173,http://localhost:5173 |
 | FRONTEND_PORT, BACKEND_PORT, POSTGRES_PORT | Compose | 5173, 8080, 5432 |
 | LOG_LEVEL | backend, AI | INFO |
 | DB_URL, DB_USER, DB_PASSWORD | backend | localhost URL, documind_backend, required |

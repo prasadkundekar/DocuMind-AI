@@ -1,4 +1,4 @@
-# Creates .env with random database passwords. Safe to re-run: an existing .env is kept.
+# Creates .env with random database passwords and JWT signing key. Safe to re-run: an existing .env is kept.
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 
@@ -12,8 +12,18 @@ function New-Password {
     -join ($bytes | ForEach-Object { $_.ToString('x2') })
 }
 
+function New-Base64Secret {
+    $bytes = New-Object byte[] 32
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $rng.GetBytes($bytes)
+    $rng.Dispose()
+    [Convert]::ToBase64String($bytes)
+}
+
 $lines = Get-Content .env.example | ForEach-Object {
-    if ($_ -match '^(\w+_PASSWORD)=$') { "$($Matches[1])=$(New-Password)" } else { $_ }
+    if ($_ -match '^(\w+_PASSWORD)=$') { "$($Matches[1])=$(New-Password)" }
+    elseif ($_ -match '^JWT_SECRET=$') { "JWT_SECRET=$(New-Base64Secret)" }
+    else { $_ }
 }
 Set-Content -Path .env -Value $lines -Encoding ascii
-Write-Host 'Created .env with generated passwords.'
+Write-Host 'Created .env with generated secrets.'

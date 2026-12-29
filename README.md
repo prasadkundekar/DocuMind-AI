@@ -2,8 +2,8 @@
 
 Your documents. Your knowledge. One intelligent workspace.
 
-A document question-answering platform with cited answers. **Current state: Phase 1, the foundation.**
-No authentication, uploads, embeddings or RAG yet.
+A document question-answering platform with cited answers. **Current state: Phase 2 (authentication & user management implemented; live Docker/PostgreSQL integration deferred).**
+No uploads, embeddings or RAG yet.
 
 ## Quick start (Windows 11, Docker Desktop)
 ```powershell

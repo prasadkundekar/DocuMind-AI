@@ -55,4 +55,24 @@ class DatabaseIT {
                     .hasMessageContaining("permission denied");
         }
     }
+
+    @Test
+    void usersTableEnforcesCaseInsensitiveUniqueEmailAndAiRoleIsDenied() throws SQLException {
+        try (var backend = DriverManager.getConnection(POSTGRES.getJdbcUrl(), "documind_backend", "it-backend");
+                var stmt = backend.createStatement()) {
+            stmt.executeUpdate(
+                    "INSERT INTO app.users (email, password_hash, display_name) VALUES ('it@example.com', 'hash', 'IT User')");
+            assertThatThrownBy(() -> stmt.executeUpdate(
+                    "INSERT INTO app.users (email, password_hash, display_name) VALUES ('IT@example.com', 'hash', 'Dup')"))
+                    .hasMessageContaining("uq_users_email_lower");
+        }
+
+        try (var ai = DriverManager.getConnection(POSTGRES.getJdbcUrl(), "documind_ai", "it-ai");
+                var stmt = ai.createStatement()) {
+            assertThatThrownBy(() -> stmt.executeQuery("SELECT * FROM app.users"))
+                    .hasMessageContaining("permission denied");
+            assertThatThrownBy(() -> stmt.executeQuery("SELECT * FROM app.refresh_tokens"))
+                    .hasMessageContaining("permission denied");
+        }
+    }
 }

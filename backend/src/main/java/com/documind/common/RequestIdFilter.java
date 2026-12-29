@@ -8,11 +8,17 @@ import java.io.IOException;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import org.slf4j.MDC;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
-/** Assigns a correlation id that is logged, returned to the caller and forwarded to the AI service. */
+/**
+ * Assigns a correlation id that is logged, returned to the caller and forwarded to the AI service.
+ * Runs at highest precedence so Spring Security 401/403 responses also carry {@code X-Request-ID}.
+ */
 @Component
+@Order(Ordered.HIGHEST_PRECEDENCE)
 public class RequestIdFilter extends OncePerRequestFilter {
     public static final String HEADER = "X-Request-ID";
     public static final String MDC_KEY = "requestId";

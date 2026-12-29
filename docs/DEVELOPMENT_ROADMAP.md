@@ -16,14 +16,14 @@ Each phase ends runnable, with tests passing and docs updated. Phase 0 (blueprin
 - **Acceptance:** `start.ps1` passes on your machine; `mvn verify` passes; stopping ai-service shows "degraded".
 - **Testing:** see TESTING_STRATEGY.md.
 
-## Phase 2: Authentication
+## Phase 2: Authentication (implemented; live DB/Docker verification pending)
 - **Objectives / features:** accounts, JWT with refresh rotation, per-user isolation, login and register pages.
-- **Files:** backend `auth/`, `user/`; `V2__users.sql`; frontend `features/auth/`, routing.
+- **Files:** backend `config/`, `auth/`, `user/`; `V2__users.sql`; frontend `features/auth/`, `features/profile/`, routing.
 - **Dependencies:** Phase 1.
-- **Steps:** migration, JPA entities, Spring Security chain (health public), auth endpoints, client token handling, protected routes.
-- **Output:** a user can register, log in, stay logged in and log out.
-- **Acceptance:** protected endpoints return 401 without a valid token; reused refresh token revokes its family.
-- **Testing:** token expiry and tampering, two-user tests, form tests.
+- **Steps:** migration, JPA entities, Spring Security chain (health and status public), auth endpoints, CSRF/origin validation, client in-memory token handling, protected routes.
+- **Output:** a user can register, log in, stay logged in, view profile and log out.
+- **Acceptance:** protected endpoints return 401 without a valid token and 403 for disabled/locked accounts; reused refresh token revokes its family.
+- **Testing:** unit/MockMvc/Vitest suites passing; Testcontainers `DatabaseIT` deferred until Docker stage.
 
 ## Phase 3: Documents and collections
 - **Objectives / features:** upload, list, download, delete, organize.
