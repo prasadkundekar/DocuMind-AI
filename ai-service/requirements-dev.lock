@@ -1,0 +1,26 @@
+# DocuMind AI — AI Service Universal Development-Only Lockfile (Python 3.12, Win x64 + Linux x86_64)
+# generated-at-utc: 2026-12-29T19:36:47Z
+# resolver: uv 0.14.0 (5fa93ac02 2026-12-17 x86_64-pc-windows-msvc)
+# command: uv pip compile --universal --generate-hashes --python-version 3.12 --no-header --no-annotate --index-url https://pypi.org/simple --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match --override torch==2.16.0+cpu requirements-dev.txt (delta excluding runtime packages)
+# python-version: 3.12
+# source-file: requirements-dev.txt
+# source-sha256: d1b7e7e96fa8f1b204038f657fcd7433acbfd0308b1a94374ec1cbcb1fe5307e
+# runtime-lock-sha256: e939c3715b8be68b39f519d6b6bd2e0f8fb68b417dfbad25b6d6699a1b942895
+# torch-cpu-version: 2.16.0+cpu
+#
+# All 3 entries below resolve exclusively from PyPI (https://pypi.org/simple).
+# Install AFTER verified CPU-only torch==2.16.0+cpu and requirements.lock:
+#   python -m pip install --no-deps --require-hashes --index-url https://pypi.org/simple -r requirements-dev.lock
+#   python -m pip check
+#
+# Strictly disjoint from requirements.lock (shared transitive packages such as httpx2,
+# httpcore2, truststore, Pygments, and colorama live in requirements.lock).
+iniconfig==2.3.1 \
+    --hash=sha256:67f4b9c50da0dedf52af349e7749a80a9057a5031199791b906c3bb3ae878960 \
+    --hash=sha256:9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7
+pluggy==1.7.0 \
+    --hash=sha256:7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec \
+    --hash=sha256:d1eaa46ebb595891b860ab086b4d09c8588af65ebd4361b8e8f4bb8920b90ba8
+pytest==9.2.0 \
+    --hash=sha256:07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588 \
+    --hash=sha256:97c4f3b1f3c7414aa36465e09b8220f1d03627993bd51b1282e193753c80557b
