@@ -1,3 +1,4 @@
+import { useQueryClient } from '@tanstack/react-query'
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { configureAuthInterceptors, runSingleFlightRefresh, setAccessToken } from '@/lib/api'
 import {
@@ -23,6 +24,7 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null)
 
 export function AuthProvider({ children, skipInitialRefresh = false }: { children: ReactNode; skipInitialRefresh?: boolean }) {
+  const queryClient = useQueryClient()
   const [user, setUser] = useState<UserProfile | null>(null)
   const [isLoading, setIsLoading] = useState(!skipInitialRefresh)
   const initializedRef = useRef(false)
@@ -35,7 +37,8 @@ export function AuthProvider({ children, skipInitialRefresh = false }: { childre
   const clearSession = useCallback(() => {
     setAccessToken(null)
     setUser(null)
-  }, [])
+    queryClient.clear()
+  }, [queryClient])
 
   const performRefresh = useCallback(async (): Promise<string | null> => {
     return runSingleFlightRefresh(async () => {

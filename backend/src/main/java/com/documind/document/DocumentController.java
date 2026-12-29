@@ -2,8 +2,12 @@ package com.documind.document;
 
 import com.documind.common.InvalidInputException;
 import com.documind.common.PageResponse;
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.core.io.InputStreamResource;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ContentDisposition;
@@ -30,6 +34,7 @@ import tools.jackson.databind.JsonNode;
 @RequestMapping("/api/v1/documents")
 @PreAuthorize("hasAnyRole('USER','ADMIN')")
 class DocumentController {
+    private static final Logger log = LoggerFactory.getLogger(DocumentController.class);
     private final DocumentService documents;
 
     DocumentController(DocumentService documents) {
@@ -85,18 +90,39 @@ class DocumentController {
 
     @GetMapping("/{id}/content")
     ResponseEntity<InputStreamResource> download(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
-        DocumentDownload download = documents.openContent(ownerId(jwt), id);
+        UUID currentOwnerId = ownerId(jwt);
+        DocumentResponse metadata = documents.get(currentOwnerId, id);
+        MediaType mediaType = MediaType.parseMediaType(metadata.mediaType());
         ContentDisposition disposition = ContentDisposition.attachment()
-                .filename(download.filename(), StandardCharsets.UTF_8)
+                .filename(metadata.filename(), StandardCharsets.UTF_8)
                 .build();
 
-        return ResponseEntity.ok()
-                .contentType(MediaType.parseMediaType(download.mediaType()))
-                .contentLength(download.sizeBytes())
-                .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
-                .header("X-Content-Type-Options", "nosniff")
-                .cacheControl(CacheControl.noStore().cachePrivate())
-                .body(new InputStreamResource(download.content()));
+        DocumentDownload download = documents.openContent(currentOwnerId, id);
+        InputStream stream = download.content();
+        try {
+            return ResponseEntity.ok()
+                    .contentType(mediaType)
+                    .contentLength(download.sizeBytes())
+                    .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
+                    .header("X-Content-Type-Options", "nosniff")
+                    .cacheControl(CacheControl.noStore().cachePrivate())
+                    .body(new InputStreamResource(stream));
+        } catch (RuntimeException ex) {
+            closeQuietly(stream, ex);
+            throw ex;
+        }
+    }
+
+    private static void closeQuietly(InputStream stream, RuntimeException primary) {
+        if (stream == null) {
+            return;
+        }
+        try {
+            stream.close();
+        } catch (IOException closeEx) {
+            log.warn("Failed to close document download stream after response assembly error", closeEx);
+            primary.addSuppressed(closeEx);
+        }
     }
 
     private static UpdateDocumentRequest parseUpdateRequest(JsonNode body) {

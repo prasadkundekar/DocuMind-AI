@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
@@ -50,6 +51,7 @@ import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.multipart.MultipartException;
 
 @WebMvcTest(DocumentController.class)
 @Import({SecurityConfig.class, JwtConfig.class, JwtService.class, TimeConfig.class})
@@ -122,6 +124,7 @@ class DocumentControllerTest {
                 .thenThrow(new DuplicateDocumentException("A document with the same content has already been uploaded."))
                 .thenThrow(new DocumentTooLargeException("File exceeds the maximum allowed size of 25 MiB."))
                 .thenThrow(new MaxUploadSizeExceededException(26_214_400L))
+                .thenThrow(new MultipartException("internal apache parser detail /var/tmp/secret"))
                 .thenThrow(new UnsupportedDocumentException("File content is not a valid PDF document."));
 
         mvc.perform(multipart("/api/v1/documents").file(file).header("Authorization", "Bearer " + ownerJwt))
@@ -144,8 +147,32 @@ class DocumentControllerTest {
                 .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
 
         mvc.perform(multipart("/api/v1/documents").file(file).header("Authorization", "Bearer " + ownerJwt))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.title").value("Malformed multipart request"))
+                .andExpect(jsonPath("$.detail").value("The multipart upload request could not be parsed."))
+                .andExpect(content().string(Matchers.not(Matchers.containsString("apache"))))
+                .andExpect(content().string(Matchers.not(Matchers.containsString("/var/tmp/secret"))));
+
+        mvc.perform(multipart("/api/v1/documents").file(file).header("Authorization", "Bearer " + ownerJwt))
                 .andExpect(status().isUnsupportedMediaType())
                 .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
+    }
+
+    @Test
+    void doesNotOpenStreamWhenDownloadHeaderConstructionFails() throws Exception {
+        UUID docId = UUID.randomUUID();
+        Instant now = Instant.parse("2026-12-29T10:00:00Z");
+        DocumentResponse badMediaType = new DocumentResponse(
+                docId, null, null, "broken.pdf", "not a valid media type", 9, "d".repeat(64), DocumentStatus.UPLOADED, null, null, now, now);
+        when(documentService.get(ownerId, docId)).thenReturn(badMediaType);
+
+        mvc.perform(get("/api/v1/documents/" + docId + "/content").header("Authorization", "Bearer " + ownerJwt))
+                .andExpect(status().isInternalServerError())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.detail").value("An unexpected error occurred."));
+
+        verify(documentService, never()).openContent(ownerId, docId);
     }
 
     @Test

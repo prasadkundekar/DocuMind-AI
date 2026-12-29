@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -17,9 +18,11 @@ import com.documind.collection.CollectionNotFoundException;
 import com.documind.collection.CollectionRepository;
 import com.documind.common.InvalidInputException;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -27,6 +30,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import org.hibernate.exception.ConstraintViolationException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -153,6 +157,88 @@ class DocumentServiceTest {
     }
 
     @Test
+    void detectsConstraintsUsingHibernateMetadataSqlStateAndNestedCauses() {
+        MockMultipartFile file = new MockMultipartFile("file", "race.pdf", "application/pdf", "%PDF-1.7\nx".getBytes(StandardCharsets.US_ASCII));
+        StagedObject staged = stubStaged(10L, SHA);
+        when(storage.stage(any(), anyLong())).thenReturn(staged);
+        when(validator.validate(staged, "race.pdf"))
+                .thenReturn(new DocumentContentValidator.ValidatedDocument("race.pdf", "pdf", DocumentContentValidator.MEDIA_PDF));
+        when(documentRepo.existsByOwnerIdAndSha256(ownerId, SHA)).thenReturn(false);
+
+        ConstraintViolationException quotedSchemaDup = new ConstraintViolationException(
+                "duplicate", new SQLException("dup", "23505"), "\"app\".\"UQ_DOCUMENTS_OWNER_SHA256\"");
+        ConstraintViolationException wrongSqlState = new ConstraintViolationException(
+                "mismatch", new SQLException("fk", "23503"), "uq_documents_owner_sha256");
+        ConstraintViolationException prefixOtherConstraint = new ConstraintViolationException(
+                "uq_documents_owner_sha256 mentioned in message",
+                new SQLException("dup", "23505"),
+                "uq_documents_owner_sha256_extra");
+        ConstraintViolationException fkConstraint = new ConstraintViolationException(
+                "fk", new SQLException("fk", "23503"), "fk_documents_collection_owner");
+        DataIntegrityViolationException nestedWrongSqlStateFallback = new DataIntegrityViolationException(
+                "wrapper",
+                new SQLException("violates unique constraint \"uq_documents_owner_sha256\"", "23503"));
+        DataIntegrityViolationException partialTokenFallback = new DataIntegrityViolationException(
+                "violates unique constraint \"uq_documents_owner_sha256_v2\"");
+
+        when(documentRepo.saveAndFlush(any(DocumentEntity.class)))
+                .thenThrow(new DataIntegrityViolationException("wrap", quotedSchemaDup))
+                .thenThrow(new DataIntegrityViolationException("wrap", wrongSqlState))
+                .thenThrow(new DataIntegrityViolationException("wrap", prefixOtherConstraint))
+                .thenThrow(new DataIntegrityViolationException("wrap", fkConstraint))
+                .thenThrow(nestedWrongSqlStateFallback)
+                .thenThrow(partialTokenFallback);
+
+        assertThatThrownBy(() -> service.upload(ownerId, file, null))
+                .isInstanceOf(DuplicateDocumentException.class);
+        assertThatThrownBy(() -> service.upload(ownerId, file, null))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> service.upload(ownerId, file, null))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> service.upload(ownerId, file, null))
+                .isInstanceOf(CollectionNotFoundException.class);
+        assertThatThrownBy(() -> service.upload(ownerId, file, null))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> service.upload(ownerId, file, null))
+                .isInstanceOf(DataIntegrityViolationException.class);
+
+        verify(storage, times(6)).delete(anyString());
+    }
+
+    @Test
+    void compensatesPromotedFileWhenUploadStreamCloseThrowsAfterPromoteAndPreservesPrimaryError() throws Exception {
+        InputStream closeFailingStream = new ByteArrayInputStream("%PDF-1.7\nx".getBytes(StandardCharsets.US_ASCII)) {
+            @Override
+            public void close() throws IOException {
+                throw new IOException("simulated close failure");
+            }
+        };
+        MockMultipartFile file = new MockMultipartFile("file", "close-fail.pdf", "application/pdf", "%PDF-1.7\nx".getBytes(StandardCharsets.US_ASCII)) {
+            @Override
+            public InputStream getInputStream() {
+                return closeFailingStream;
+            }
+        };
+        StagedObject staged = stubStaged(10L, SHA);
+        when(storage.stage(any(), anyLong())).thenReturn(staged);
+        when(validator.validate(staged, "close-fail.pdf"))
+                .thenReturn(new DocumentContentValidator.ValidatedDocument("close-fail.pdf", "pdf", DocumentContentValidator.MEDIA_PDF));
+        when(documentRepo.existsByOwnerIdAndSha256(ownerId, SHA)).thenReturn(false);
+        doThrow(new StorageException("cleanup failed")).when(storage).delete(anyString());
+
+        assertThatThrownBy(() -> service.upload(ownerId, file, null))
+                .isInstanceOf(StorageException.class)
+                .hasMessage("Failed to read uploaded file.")
+                .hasCauseInstanceOf(IOException.class)
+                .hasRootCauseMessage("simulated close failure");
+
+        ArgumentCaptor<String> promotedKey = ArgumentCaptor.forClass(String.class);
+        verify(storage).promote(eq(staged), promotedKey.capture());
+        verify(storage).delete(promotedKey.getValue());
+        verify(documentRepo, never()).saveAndFlush(any(DocumentEntity.class));
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     void listsDocumentsWithBatchedCollectionNamesAndValidatesFilters() throws Exception {
         UUID colId = UUID.randomUUID();
@@ -234,10 +320,15 @@ class DocumentServiceTest {
         when(documentRepo.findByIdAndOwnerId(entity.getId(), ownerId)).thenReturn(Optional.of(entity));
         when(documentRepo.findByIdAndOwnerId(entity.getId(), otherUserId)).thenReturn(Optional.empty());
 
-        // Cross-user delete -> 404
-        assertThatThrownBy(() -> service.delete(otherUserId, entity.getId()))
-                .isInstanceOf(DocumentNotFoundException.class);
-        verify(documentRepo, never()).delete(any(DocumentEntity.class));
+        // Cross-user delete -> 404 (with active synchronization)
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            assertThatThrownBy(() -> service.delete(otherUserId, entity.getId()))
+                    .isInstanceOf(DocumentNotFoundException.class);
+            verify(documentRepo, never()).delete(any(DocumentEntity.class));
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
 
         // Active synchronization: file must NOT be deleted on rollback.
         TransactionSynchronizationManager.initSynchronization();
@@ -257,6 +348,38 @@ class DocumentServiceTest {
         try {
             service.delete(ownerId, entity.getId());
             verify(storage, never()).delete(key);
+            TransactionSynchronizationManager.getSynchronizations().get(0).afterCommit();
+            verify(storage).delete(key);
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
+    @Test
+    void failsSafelyWhenDeleteCalledWithoutActiveTransactionSynchronization() throws Exception {
+        String key = LocalDocumentStorage.generateStorageKey(ownerId, 2026, 12, "pdf");
+        DocumentEntity entity = doc(ownerId, null, "no-tx.pdf", key);
+        when(documentRepo.findByIdAndOwnerId(entity.getId(), ownerId)).thenReturn(Optional.of(entity));
+
+        assertThatThrownBy(() -> service.delete(ownerId, entity.getId()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Active transaction synchronization");
+
+        verify(documentRepo, never()).delete(any(DocumentEntity.class));
+        verify(documentRepo, never()).flush();
+        verify(storage, never()).delete(anyString());
+    }
+
+    @Test
+    void swallowsAfterCommitStorageDeletionFailureWithoutFailingCommit() throws Exception {
+        String key = LocalDocumentStorage.generateStorageKey(ownerId, 2026, 12, "pdf");
+        DocumentEntity entity = doc(ownerId, null, "after-commit-fail.pdf", key);
+        when(documentRepo.findByIdAndOwnerId(entity.getId(), ownerId)).thenReturn(Optional.of(entity));
+        doThrow(new StorageException("disk offline")).when(storage).delete(key);
+
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            service.delete(ownerId, entity.getId());
             TransactionSynchronizationManager.getSynchronizations().get(0).afterCommit();
             verify(storage).delete(key);
         } finally {

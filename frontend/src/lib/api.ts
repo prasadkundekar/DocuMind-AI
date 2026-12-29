@@ -1,10 +1,18 @@
-import axios, { type AxiosError, type InternalAxiosRequestConfig } from 'axios'
+import axios, { AxiosHeaders, type AxiosError, type AxiosRequestConfig, type InternalAxiosRequestConfig } from 'axios'
 
 export type State = 'UP' | 'DEGRADED' | 'DOWN'
 
 export interface SystemStatus {
   status: State
   components: { backend: State; database: State; aiService: State }
+}
+
+export interface PageResponse<T> {
+  content: T[]
+  page: number
+  size: number
+  totalElements: number
+  totalPages: number
 }
 
 export interface ProblemDetail {
@@ -15,8 +23,14 @@ export interface ProblemDetail {
   errors?: Record<string, string>
 }
 
+export interface MultipartRetryConfig extends AxiosRequestConfig {
+  /** Optional factory to rebuild a fresh FormData payload if a 401 refresh triggers a retry. */
+  buildFormData?: () => FormData
+}
+
 interface RetryableConfig extends InternalAxiosRequestConfig {
   _retried?: boolean
+  buildFormData?: () => FormData
 }
 
 export const ACCOUNT_UNAVAILABLE_CODE = 'ACCOUNT_UNAVAILABLE'
@@ -104,14 +118,27 @@ api.interceptors.response.use(
       return Promise.reject(error)
     }
 
-    if (status === 401 && original && !original._retried && !isAuthEndpoint && refreshHandler) {
+    if (status === 401 && original && !original._retried && !isAuthEndpoint && !original.signal?.aborted && refreshHandler) {
       original._retried = true
       const nextToken = await runSingleFlightRefresh(refreshHandler)
-      if (nextToken) {
-        original.headers.Authorization = `Bearer ${nextToken}`
+      if (nextToken && !original.signal?.aborted) {
+        const headers = AxiosHeaders.from(original.headers)
+        headers.set('Authorization', `Bearer ${nextToken}`)
+
+        if (typeof original.buildFormData === 'function') {
+          original.data = original.buildFormData()
+          headers.delete('Content-Type')
+        } else if (typeof FormData !== 'undefined' && original.data instanceof FormData) {
+          // Clear any boundary header set on the previous attempt so the browser generates a fresh one.
+          headers.delete('Content-Type')
+        }
+
+        original.headers = headers
         return api(original)
       }
-      authFailureHandler?.()
+      if (!nextToken) {
+        authFailureHandler?.()
+      }
     }
     return Promise.reject(error)
   },
@@ -123,11 +150,47 @@ export function extractErrorMessage(error: unknown, fallback = 'Something went w
     if (detail) {
       return detail
     }
+    if (error.response?.status === 413) {
+      return 'File exceeds the maximum allowed size of 25 MiB.'
+    }
     if (error.message === 'Network Error') {
       return 'Cannot reach the server. Check your connection and try again.'
     }
   }
   return fallback
+}
+
+/** Extracts problem+json details from Axios blob error responses (e.g. failed downloads). */
+export async function extractBlobErrorMessage(
+  error: unknown,
+  fallback = 'Something went wrong. Please try again.',
+): Promise<string> {
+  if (axios.isAxiosError(error)) {
+    const data = error.response?.data
+    if (typeof Blob !== 'undefined' && data instanceof Blob) {
+      const contentType = String(error.response?.headers?.['content-type'] ?? '').toLowerCase()
+      const looksJson =
+        contentType.includes('json') || contentType.includes('problem+json') || data.type.toLowerCase().includes('json')
+      if (looksJson) {
+        try {
+          const parsed = JSON.parse(await data.text()) as ProblemDetail
+          if (parsed.detail) {
+            return parsed.detail
+          }
+        } catch {
+          // Fall through to status/generic fallback when blob body is not valid JSON.
+        }
+      }
+      if (error.response?.status === 413) {
+        return 'File exceeds the maximum allowed size of 25 MiB.'
+      }
+      if (error.response?.status === 404) {
+        return 'The requested document was not found.'
+      }
+      return fallback
+    }
+  }
+  return extractErrorMessage(error, fallback)
 }
 
 export async function fetchSystemStatus(): Promise<SystemStatus> {

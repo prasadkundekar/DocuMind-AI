@@ -7,6 +7,7 @@ import com.documind.common.InvalidInputException;
 import com.documind.common.PageResponse;
 import java.io.IOException;
 import java.io.InputStream;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.YearMonth;
 import java.time.ZoneOffset;
@@ -17,7 +18,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import org.hibernate.exception.ConstraintViolationException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -43,6 +46,12 @@ public class DocumentService {
 
     private static final String DUPLICATE_SHA_CONSTRAINT = "uq_documents_owner_sha256";
     private static final String COLLECTION_FK_CONSTRAINT = "fk_documents_collection_owner";
+    private static final String SQLSTATE_UNIQUE_VIOLATION = "23505";
+    private static final String SQLSTATE_FK_VIOLATION = "23503";
+    private static final Pattern DUPLICATE_SHA_TOKEN =
+            Pattern.compile("(?<![a-z0-9_])" + Pattern.quote(DUPLICATE_SHA_CONSTRAINT) + "(?![a-z0-9_])");
+    private static final Pattern COLLECTION_FK_TOKEN =
+            Pattern.compile("(?<![a-z0-9_])" + Pattern.quote(COLLECTION_FK_CONSTRAINT) + "(?![a-z0-9_])");
 
     private static final Set<String> ALLOWED_SORT_FIELDS = Set.of("createdAt", "filename", "sizeBytes", "status");
     private static final Set<String> ALLOWED_MEDIA_TYPES = Set.of(
@@ -97,6 +106,7 @@ public class DocumentService {
         String sha256;
         long sizeBytes;
         String storageKey;
+        String promotedKey = null;
 
         try (InputStream uploadStream = file.getInputStream();
                 StagedObject staged = storage.stage(uploadStream, storageProperties.maxFileBytes())) {
@@ -112,8 +122,17 @@ public class DocumentService {
             storageKey = LocalDocumentStorage.generateStorageKey(
                     ownerId, month.getYear(), month.getMonthValue(), validated.canonicalExtension());
             storage.promote(staged, storageKey);
+            promotedKey = storageKey;
         } catch (IOException ex) {
+            if (promotedKey != null) {
+                compensateDelete(promotedKey);
+            }
             throw new StorageException("Failed to read uploaded file.", ex);
+        } catch (RuntimeException ex) {
+            if (promotedKey != null) {
+                compensateDelete(promotedKey);
+            }
+            throw ex;
         }
 
         // Persist metadata in a short DB transaction (zero file I/O inside transaction).
@@ -134,10 +153,10 @@ public class DocumentService {
             return DocumentResponse.from(saved, collectionName);
         } catch (DataIntegrityViolationException ex) {
             compensateDelete(storageKey);
-            if (containsConstraint(ex, DUPLICATE_SHA_CONSTRAINT)) {
+            if (matchesConstraint(ex, DUPLICATE_SHA_CONSTRAINT, SQLSTATE_UNIQUE_VIOLATION, DUPLICATE_SHA_TOKEN)) {
                 throw new DuplicateDocumentException("A document with the same content has already been uploaded.");
             }
-            if (containsConstraint(ex, COLLECTION_FK_CONSTRAINT)) {
+            if (matchesConstraint(ex, COLLECTION_FK_CONSTRAINT, SQLSTATE_FK_VIOLATION, COLLECTION_FK_TOKEN)) {
                 throw new CollectionNotFoundException("Collection not found.");
             }
             throw ex;
@@ -215,7 +234,7 @@ public class DocumentService {
         try {
             saved = documents.saveAndFlush(entity);
         } catch (DataIntegrityViolationException ex) {
-            if (containsConstraint(ex, COLLECTION_FK_CONSTRAINT)) {
+            if (matchesConstraint(ex, COLLECTION_FK_CONSTRAINT, SQLSTATE_FK_VIOLATION, COLLECTION_FK_TOKEN)) {
                 throw new CollectionNotFoundException("Collection not found.");
             }
             throw ex;
@@ -229,21 +248,20 @@ public class DocumentService {
      */
     @Transactional
     public void delete(UUID ownerId, UUID documentId) {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            throw new IllegalStateException("Active transaction synchronization is required to delete a document.");
+        }
         DocumentEntity entity = requireOwnedDocument(ownerId, documentId);
         String storageKey = entity.getStorageKey();
         documents.delete(entity);
         documents.flush();
 
-        if (TransactionSynchronizationManager.isSynchronizationActive()) {
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCommit() {
-                    deleteAfterCommit(documentId, storageKey);
-                }
-            });
-        } else {
-            deleteAfterCommit(documentId, storageKey);
-        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                deleteAfterCommit(documentId, storageKey);
+            }
+        });
     }
 
     public DocumentDownload openContent(UUID ownerId, UUID documentId) {
@@ -369,16 +387,71 @@ public class DocumentService {
         return PageRequest.of(page, size, Sort.by(direction, field));
     }
 
-    private static boolean containsConstraint(Throwable error, String constraintName) {
+    static boolean matchesConstraint(
+            Throwable error, String expectedConstraint, String expectedSqlState, Pattern fallbackToken) {
+        boolean sawHibernateConstraint = false;
+        boolean sawSqlState = false;
+        boolean sqlStateMatched = false;
+
         Throwable current = error;
         while (current != null) {
+            if (current instanceof ConstraintViolationException cve) {
+                sawHibernateConstraint = true;
+                String sqlState = cve.getSQLState();
+                if (sqlState != null && !sqlState.isBlank()) {
+                    sawSqlState = true;
+                    if (!expectedSqlState.equals(sqlState)) {
+                        return false;
+                    }
+                    sqlStateMatched = true;
+                }
+                String actualName = normalizeConstraintName(cve.getConstraintName());
+                if (actualName != null) {
+                    return expectedConstraint.equalsIgnoreCase(actualName);
+                }
+            } else if (current instanceof SQLException sqlEx) {
+                String sqlState = sqlEx.getSQLState();
+                if (sqlState != null && !sqlState.isBlank()) {
+                    sawSqlState = true;
+                    if (expectedSqlState.equals(sqlState)) {
+                        sqlStateMatched = true;
+                    }
+                }
+            }
+            current = current.getCause();
+        }
+
+        if (sawSqlState && !sqlStateMatched) {
+            return false;
+        }
+        if (sawHibernateConstraint && !sqlStateMatched) {
+            return false;
+        }
+
+        // Conservative fallback for drivers or exceptions without structured constraint metadata.
+        current = error;
+        while (current != null) {
             String message = current.getMessage();
-            if (message != null && message.toLowerCase(Locale.ROOT).contains(constraintName)) {
+            if (message != null && fallbackToken.matcher(message.toLowerCase(Locale.ROOT)).find()) {
                 return true;
             }
             current = current.getCause();
         }
         return false;
+    }
+
+    private static String normalizeConstraintName(String rawName) {
+        if (rawName == null) {
+            return null;
+        }
+        String trimmed = rawName.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        int lastDot = trimmed.lastIndexOf('.');
+        String unqualified = lastDot >= 0 ? trimmed.substring(lastDot + 1) : trimmed;
+        String unquoted = unqualified.replace("\"", "").trim();
+        return unquoted.isEmpty() ? null : unquoted;
     }
 }
 

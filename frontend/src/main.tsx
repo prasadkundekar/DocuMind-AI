@@ -6,6 +6,7 @@ import { AuthProvider } from '@/features/auth/AuthContext'
 import { LoginPage } from '@/features/auth/LoginPage'
 import { ProtectedRoute } from '@/features/auth/ProtectedRoute'
 import { RegisterPage } from '@/features/auth/RegisterPage'
+import { DocumentsPage } from '@/features/documents/DocumentsPage'
 import { WorkspacePage } from '@/features/profile/WorkspacePage'
 import { StatusPage } from '@/features/status/StatusPage'
 import './index.css'
@@ -26,6 +27,14 @@ createRoot(document.getElementById('root')!).render(
               element={
                 <ProtectedRoute>
                   <WorkspacePage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/documents"
+              element={
+                <ProtectedRoute>
+                  <DocumentsPage />
                 </ProtectedRoute>
               }
             />

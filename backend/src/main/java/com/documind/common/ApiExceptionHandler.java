@@ -30,6 +30,7 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.multipart.MultipartException;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 
 /** All errors leave the API as RFC 9457 problem details, without internal information. */
@@ -103,6 +104,21 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
         return ResponseEntity.status(HttpStatus.CONTENT_TOO_LARGE)
                 .contentType(MediaType.APPLICATION_PROBLEM_JSON)
                 .body(body);
+    }
+
+    @ExceptionHandler(MultipartException.class)
+    ResponseEntity<ProblemDetail> malformedMultipart(MultipartException ex) {
+        if (ex instanceof MaxUploadSizeExceededException) {
+            return problem(
+                    HttpStatus.CONTENT_TOO_LARGE,
+                    "File too large",
+                    "File exceeds the maximum allowed size of 25 MiB.");
+        }
+        log.warn("Malformed multipart request rejected");
+        return problem(
+                HttpStatus.BAD_REQUEST,
+                "Malformed multipart request",
+                "The multipart upload request could not be parsed.");
     }
 
     @ExceptionHandler(UnsupportedDocumentException.class)

@@ -25,6 +25,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.transaction.support.TransactionOperations;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 class DocumentServiceStorageIntegrationTest {
     @TempDir Path tempDir;
@@ -81,8 +83,31 @@ class DocumentServiceStorageIntegrationTest {
             assertThat(in.readAllBytes()).isEqualTo(content);
         }
 
-        service.delete(ownerId, created.id());
-        assertThat(Files.exists(tempDir.resolve(savedHolder[0].getStorageKey()))).isFalse();
+        // Without transaction synchronization, delete must fail safely and preserve the file.
+        assertThatThrownBy(() -> service.delete(ownerId, created.id()))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(Files.exists(tempDir.resolve(savedHolder[0].getStorageKey()))).isTrue();
+
+        // Rollback preserves the file; commit removes it.
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            service.delete(ownerId, created.id());
+            TransactionSynchronizationManager.getSynchronizations().get(0)
+                    .afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK);
+            assertThat(Files.exists(tempDir.resolve(savedHolder[0].getStorageKey()))).isTrue();
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
+
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            service.delete(ownerId, created.id());
+            assertThat(Files.exists(tempDir.resolve(savedHolder[0].getStorageKey()))).isTrue();
+            TransactionSynchronizationManager.getSynchronizations().get(0).afterCommit();
+            assertThat(Files.exists(tempDir.resolve(savedHolder[0].getStorageKey()))).isFalse();
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
     }
 
     @Test
