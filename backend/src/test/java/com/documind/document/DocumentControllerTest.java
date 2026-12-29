@@ -24,6 +24,7 @@ import com.documind.config.AuthProperties;
 import com.documind.config.JwtConfig;
 import com.documind.config.SecurityConfig;
 import com.documind.config.TimeConfig;
+import com.documind.processing.ProcessingJobService;
 import com.documind.user.UserEntity;
 import com.documind.user.UserRepository;
 import com.documind.user.UserRole;
@@ -73,6 +74,7 @@ class DocumentControllerTest {
     @Autowired MockMvc mvc;
     @Autowired JwtService jwtService;
     @MockitoBean DocumentService documentService;
+    @MockitoBean ProcessingJobService processingJobService;
     @MockitoBean UserRepository userRepository;
 
     private UUID ownerId;

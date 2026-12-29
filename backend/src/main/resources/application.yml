@@ -48,6 +48,19 @@ logging:
 documind:
   ai-service:
     url: ${AI_SERVICE_URL:http://localhost:8000}
+    internal-token: ${INTERNAL_SERVICE_TOKEN:}
+    connect-timeout: ${AI_SERVICE_CONNECT_TIMEOUT:5s}
+    process-timeout: ${AI_SERVICE_PROCESS_TIMEOUT:310s}
+    max-response-bytes: 65536
+  processing:
+    enabled: ${PROCESSING_WORKER_ENABLED:false}
+    poll-interval: 2s
+    reaper-interval: 15s
+    lease-duration: 120s
+    heartbeat-interval: 30s
+    expiry-safety-margin: 10s
+    worker-concurrency: 1
+    shutdown-timeout: 10s
   storage:
     root-path: ${DOCUMENT_STORAGE_PATH:/var/lib/documind/uploads}
     max-file-bytes: ${DOCUMENT_MAX_FILE_BYTES:26214400}

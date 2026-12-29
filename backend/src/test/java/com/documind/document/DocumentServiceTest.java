@@ -17,6 +17,8 @@ import com.documind.collection.CollectionEntity;
 import com.documind.collection.CollectionNotFoundException;
 import com.documind.collection.CollectionRepository;
 import com.documind.common.InvalidInputException;
+import com.documind.processing.ProcessingJobEntity;
+import com.documind.processing.ProcessingJobRepository;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -50,6 +52,7 @@ class DocumentServiceTest {
 
     private DocumentRepository documentRepo;
     private CollectionRepository collectionRepo;
+    private ProcessingJobRepository processingJobRepo;
     private DocumentStorage storage;
     private DocumentContentValidator validator;
     private StorageProperties properties;
@@ -61,17 +64,21 @@ class DocumentServiceTest {
     void setUp() {
         documentRepo = mock(DocumentRepository.class);
         collectionRepo = mock(CollectionRepository.class);
+        processingJobRepo = mock(ProcessingJobRepository.class);
         storage = mock(DocumentStorage.class);
         validator = mock(DocumentContentValidator.class);
         properties = new StorageProperties("/var/lib/documind/uploads", StorageProperties.DEFAULT_MAX_FILE_BYTES);
         service = new DocumentService(
                 documentRepo,
                 collectionRepo,
+                processingJobRepo,
                 storage,
                 validator,
                 properties,
                 TransactionOperations.withoutTransaction(),
                 Clock.fixed(T0, ZoneOffset.UTC));
+        when(processingJobRepo.saveAndFlush(any(ProcessingJobEntity.class)))
+                .thenAnswer(inv -> inv.getArgument(0));
         ownerId = UUID.randomUUID();
         otherUserId = UUID.randomUUID();
     }
@@ -104,6 +111,7 @@ class DocumentServiceTest {
         assertThat(res.sha256()).isEqualTo(SHA);
         assertThat(res.createdAt()).isEqualTo(T0);
         verify(storage).promote(eq(staged), anyString());
+        verify(processingJobRepo).saveAndFlush(any(ProcessingJobEntity.class));
         verify(storage, never()).delete(anyString());
     }
 
@@ -275,7 +283,7 @@ class DocumentServiceTest {
     @Test
     void updatesCollectionAssignmentUnassignsAndSkipsNoOp() throws Exception {
         DocumentService laterService = new DocumentService(
-                documentRepo, collectionRepo, storage, validator, properties,
+                documentRepo, collectionRepo, processingJobRepo, storage, validator, properties,
                 TransactionOperations.withoutTransaction(), Clock.fixed(T1, ZoneOffset.UTC));
         UUID oldColId = UUID.randomUUID();
         UUID newColId = UUID.randomUUID();

@@ -2,6 +2,7 @@ package com.documind.processing;
 
 import java.time.Instant;
 import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -10,10 +11,128 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 public interface ProcessingJobRepository extends JpaRepository<ProcessingJobEntity, UUID> {
+    interface JobCandidateProjection {
+        UUID getId();
+
+        UUID getDocumentId();
+
+        UUID getOwnerId();
+    }
+
     Optional<ProcessingJobEntity> findByIdAndOwnerId(UUID id, UUID ownerId);
+
+    Optional<ProcessingJobEntity> findFirstByDocumentIdAndOwnerIdOrderByCreatedAtDescIdDesc(
+            UUID documentId, UUID ownerId);
 
     boolean existsByDocumentIdAndOwnerIdAndStateIn(
             UUID documentId, UUID ownerId, Collection<ProcessingJobState> states);
+
+    /** Unlocked peek of eligible jobs for parent-first worker claiming (zero locks acquired). */
+    @Query(value = """
+            SELECT j.id AS "id", j.document_id AS "documentId", j.owner_id AS "ownerId"
+            FROM app.processing_jobs j
+            WHERE j.state IN ('PENDING', 'RETRY_WAIT')
+              AND j.attempts < j.max_attempts
+              AND j.next_run_at <= now()
+            ORDER BY j.next_run_at ASC, j.created_at ASC
+            LIMIT :limit
+            """, nativeQuery = true)
+    List<JobCandidateProjection> peekEligibleJobCandidates(@Param("limit") int limit);
+
+    /**
+     * Claims a specific job AFTER the caller has already locked {@code app.documents}
+     * (strict parent -> child lock order). Atomically clears attempt-scoped diagnostic fields
+     * ({@code error_code}, {@code last_error}, {@code completed_at}) so prior-attempt metadata
+     * can never leak into the new attempt.
+     */
+    @Query(value = """
+            WITH locked_job AS (
+                SELECT id
+                FROM app.processing_jobs
+                WHERE id = :jobId
+                  AND document_id = :documentId
+                  AND owner_id = :ownerId
+                  AND state IN ('PENDING', 'RETRY_WAIT')
+                  AND attempts < max_attempts
+                  AND next_run_at <= now()
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE app.processing_jobs j
+            SET state = 'RUNNING',
+                attempts = j.attempts + 1,
+                fencing_token = nextval('app.processing_fence_seq'),
+                lease_token = :leaseToken,
+                locked_at = now(),
+                lease_expires_at = now() + make_interval(secs => :leaseSeconds),
+                error_code = NULL,
+                last_error = NULL,
+                completed_at = NULL,
+                updated_at = now()
+            FROM locked_job l
+            WHERE j.id = l.id
+            RETURNING j.*
+            """, nativeQuery = true)
+    Optional<ProcessingJobEntity> claimSpecificJob(
+            @Param("jobId") UUID jobId,
+            @Param("documentId") UUID documentId,
+            @Param("ownerId") UUID ownerId,
+            @Param("leaseToken") UUID leaseToken,
+            @Param("leaseSeconds") int leaseSeconds);
+
+    /** Unlocked peek of expired {@code RUNNING} jobs for parent-first reaping (zero locks acquired). */
+    @Query(value = """
+            SELECT j.id AS "id", j.document_id AS "documentId", j.owner_id AS "ownerId"
+            FROM app.processing_jobs j
+            WHERE j.state = 'RUNNING'
+              AND j.lease_expires_at <= now()
+            ORDER BY j.lease_expires_at ASC
+            LIMIT :limit
+            """, nativeQuery = true)
+    List<JobCandidateProjection> peekExpiredJobCandidates(@Param("limit") int limit);
+
+    /**
+     * Re-locks and re-validates an expired {@code RUNNING} job AFTER the caller has already locked
+     * {@code app.documents} (strict parent -> child lock order).
+     */
+    @Query(value = """
+            SELECT *
+            FROM app.processing_jobs
+            WHERE id = :jobId
+              AND document_id = :documentId
+              AND owner_id = :ownerId
+              AND state = 'RUNNING'
+              AND lease_expires_at <= now()
+            FOR UPDATE SKIP LOCKED
+            """, nativeQuery = true)
+    Optional<ProcessingJobEntity> lockExpiredRunningJobSkipLocked(
+            @Param("jobId") UUID jobId,
+            @Param("documentId") UUID documentId,
+            @Param("ownerId") UUID ownerId);
+
+    /**
+     * Single-table fenced durability fallback for non-retryable errors. Cannot AB-BA deadlock
+     * with {@code app.documents}, never overwrites a superseded attempt, and refuses expired leases.
+     */
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query(value = """
+            UPDATE app.processing_jobs
+            SET error_code = :errorCode,
+                last_error = :lastError,
+                updated_at = now()
+            WHERE id = :jobId
+              AND owner_id = :ownerId
+              AND lease_token = :leaseToken
+              AND fencing_token = :fencingToken
+              AND state = 'RUNNING'
+              AND lease_expires_at > now()
+            """, nativeQuery = true)
+    int recordNonRetryableError(
+            @Param("jobId") UUID jobId,
+            @Param("ownerId") UUID ownerId,
+            @Param("leaseToken") UUID leaseToken,
+            @Param("fencingToken") long fencingToken,
+            @Param("errorCode") String errorCode,
+            @Param("lastError") String lastError);
 
     /**
      * Atomically claims the next eligible job using {@code FOR UPDATE SKIP LOCKED}, increments

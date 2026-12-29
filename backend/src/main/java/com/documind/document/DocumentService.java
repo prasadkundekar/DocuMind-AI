@@ -5,6 +5,8 @@ import com.documind.collection.CollectionNotFoundException;
 import com.documind.collection.CollectionRepository;
 import com.documind.common.InvalidInputException;
 import com.documind.common.PageResponse;
+import com.documind.processing.ProcessingJobEntity;
+import com.documind.processing.ProcessingJobRepository;
 import java.io.IOException;
 import java.io.InputStream;
 import java.sql.SQLException;
@@ -61,6 +63,7 @@ public class DocumentService {
 
     private final DocumentRepository documents;
     private final CollectionRepository collections;
+    private final ProcessingJobRepository processingJobs;
     private final DocumentStorage storage;
     private final DocumentContentValidator contentValidator;
     private final StorageProperties storageProperties;
@@ -70,6 +73,7 @@ public class DocumentService {
     public DocumentService(
             DocumentRepository documents,
             CollectionRepository collections,
+            ProcessingJobRepository processingJobs,
             DocumentStorage storage,
             DocumentContentValidator contentValidator,
             StorageProperties storageProperties,
@@ -77,6 +81,7 @@ public class DocumentService {
             Clock clock) {
         this.documents = documents;
         this.collections = collections;
+        this.processingJobs = processingJobs;
         this.storage = storage;
         this.contentValidator = contentValidator;
         this.storageProperties = storageProperties;
@@ -135,9 +140,10 @@ public class DocumentService {
             throw ex;
         }
 
-        // Persist metadata in a short DB transaction (zero file I/O inside transaction).
+        // Persist document metadata and initial PENDING processing job in one short DB transaction.
         try {
             DocumentEntity saved = transactions.execute(status -> {
+                var now = clock.instant();
                 DocumentEntity entity = new DocumentEntity(
                         ownerId,
                         collectionId,
@@ -147,8 +153,10 @@ public class DocumentService {
                         sha256,
                         storageKey,
                         DocumentStatus.UPLOADED,
-                        clock.instant());
-                return documents.saveAndFlush(entity);
+                        now);
+                DocumentEntity persisted = documents.saveAndFlush(entity);
+                processingJobs.saveAndFlush(ProcessingJobEntity.pending(persisted.getId(), ownerId, now));
+                return persisted;
             });
             return DocumentResponse.from(saved, collectionName);
         } catch (DataIntegrityViolationException ex) {

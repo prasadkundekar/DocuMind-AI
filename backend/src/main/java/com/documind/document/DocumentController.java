@@ -2,6 +2,8 @@ package com.documind.document;
 
 import com.documind.common.InvalidInputException;
 import com.documind.common.PageResponse;
+import com.documind.processing.ProcessingJobService;
+import com.documind.processing.ProcessingStatusResponse;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -36,9 +38,11 @@ import tools.jackson.databind.JsonNode;
 class DocumentController {
     private static final Logger log = LoggerFactory.getLogger(DocumentController.class);
     private final DocumentService documents;
+    private final ProcessingJobService processingJobs;
 
-    DocumentController(DocumentService documents) {
+    DocumentController(DocumentService documents, ProcessingJobService processingJobs) {
         this.documents = documents;
+        this.processingJobs = processingJobs;
     }
 
     @PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -86,6 +90,16 @@ class DocumentController {
     ResponseEntity<Void> delete(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
         documents.delete(ownerId(jwt), id);
         return ResponseEntity.noContent().build();
+    }
+
+    @PostMapping("/{id}/reprocess")
+    ResponseEntity<DocumentResponse> reprocess(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(processingJobs.requestReprocess(ownerId(jwt), id));
+    }
+
+    @GetMapping("/{id}/processing")
+    ProcessingStatusResponse processingStatus(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return processingJobs.getStatus(ownerId(jwt), id);
     }
 
     @GetMapping("/{id}/content")

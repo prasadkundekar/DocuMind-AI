@@ -175,6 +175,32 @@ public class DocumentEntity {
         this.updatedAt = Objects.requireNonNull(now, "now must not be null");
     }
 
+    /** Marks an {@code UPLOADED} document as {@code FAILED} (e.g. reaper terminal failure), preserving {@code pageCount}. */
+    public void markFailedFromUploaded(String safeFailureReason, Instant now) {
+        if (this.status != DocumentStatus.UPLOADED) {
+            throw new IllegalStateException("Cannot mark document as FAILED from status " + this.status + ".");
+        }
+        if (safeFailureReason == null || safeFailureReason.isBlank()) {
+            throw new IllegalArgumentException("failureReason must not be blank.");
+        }
+        this.status = DocumentStatus.FAILED;
+        this.failureReason = safeFailureReason.strip();
+        this.updatedAt = Objects.requireNonNull(now, "now must not be null");
+    }
+
+    /** Updates metadata on an already-{@code READY} document after successful reprocessing. */
+    public void refreshReadyMetadata(Integer pageCount, Instant now) {
+        if (this.status != DocumentStatus.READY) {
+            throw new IllegalStateException("Cannot refresh READY metadata from status " + this.status + ".");
+        }
+        if (pageCount != null && pageCount <= 0) {
+            throw new IllegalArgumentException("pageCount must be positive when provided.");
+        }
+        this.pageCount = pageCount;
+        this.failureReason = null;
+        this.updatedAt = Objects.requireNonNull(now, "now must not be null");
+    }
+
     /** Returns a {@code PROCESSING} document to {@code UPLOADED} for retry, preserving {@code pageCount}. */
     public void resetForRetry(Instant now) {
         if (this.status != DocumentStatus.PROCESSING) {

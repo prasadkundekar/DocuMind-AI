@@ -11,6 +11,7 @@ import com.documind.document.DocumentTooLargeException;
 import com.documind.document.DuplicateDocumentException;
 import com.documind.document.StorageException;
 import com.documind.document.UnsupportedDocumentException;
+import com.documind.processing.ProcessingConflictException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -88,6 +89,11 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     @ExceptionHandler(DuplicateDocumentException.class)
     ResponseEntity<ProblemDetail> duplicateDocument(DuplicateDocumentException ex) {
         return problem(HttpStatus.CONFLICT, "Duplicate document", ex.getMessage());
+    }
+
+    @ExceptionHandler(ProcessingConflictException.class)
+    ResponseEntity<ProblemDetail> processingConflict(ProcessingConflictException ex) {
+        return problem(HttpStatus.CONFLICT, "Processing conflict", ex.getMessage());
     }
 
     @ExceptionHandler(DocumentTooLargeException.class)

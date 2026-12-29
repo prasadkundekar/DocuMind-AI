@@ -7,6 +7,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.documind.collection.CollectionRepository;
+import com.documind.processing.ProcessingJobEntity;
+import com.documind.processing.ProcessingJobRepository;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Field;
@@ -40,11 +42,15 @@ class DocumentServiceStorageIntegrationTest {
     void setUp() {
         documentRepo = mock(DocumentRepository.class);
         CollectionRepository collectionRepo = mock(CollectionRepository.class);
+        ProcessingJobRepository processingJobRepo = mock(ProcessingJobRepository.class);
+        when(processingJobRepo.saveAndFlush(any(ProcessingJobEntity.class)))
+                .thenAnswer(inv -> inv.getArgument(0));
         StorageProperties props = new StorageProperties(tempDir.toString(), StorageProperties.DEFAULT_MAX_FILE_BYTES);
         storage = new LocalDocumentStorage(props);
         service = new DocumentService(
                 documentRepo,
                 collectionRepo,
+                processingJobRepo,
                 storage,
                 new DocumentContentValidator(),
                 props,
