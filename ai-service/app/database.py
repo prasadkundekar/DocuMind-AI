@@ -12,6 +12,25 @@ SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')
 """
 
 
+def open_db_connection(settings: Settings) -> psycopg.Connection:
+    """
+    Opens a short-lived, non-autocommit psycopg connection for documind_ai.
+    Callers MUST use this inside a context manager and only while holding a
+    concurrency-gate slot so active processing connections stay bounded by
+    settings.max_concurrent_jobs.
+    """
+    return psycopg.connect(
+        host=settings.db_host,
+        port=settings.db_port,
+        dbname=settings.db_name,
+        user=settings.db_user,
+        password=settings.db_password.get_secret_value(),
+        connect_timeout=settings.db_connect_timeout,
+        autocommit=False,
+        application_name="documind-ai",
+    )
+
+
 def database_is_ready(settings: Settings) -> bool:
     """True only if we can connect, pgvector is installed and migrations have run."""
     try:

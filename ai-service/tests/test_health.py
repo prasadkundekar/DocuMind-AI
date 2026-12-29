@@ -4,10 +4,15 @@ from fastapi.testclient import TestClient
 from app import main
 from app.config import Settings, get_settings
 
+TEST_TOKEN = "x" * 40
+
 
 @pytest.fixture
 def client():
-    main.app.dependency_overrides[get_settings] = lambda: Settings(db_password="unused")
+    main.app.dependency_overrides[get_settings] = lambda: Settings(
+        db_password="unused",
+        internal_service_token=TEST_TOKEN,
+    )
     yield TestClient(main.app)
     main.app.dependency_overrides.clear()
 
@@ -20,7 +25,9 @@ def test_liveness_does_not_touch_database(client, monkeypatch):
 @pytest.mark.parametrize("ready,code", [(True, 200), (False, 503)])
 def test_readiness_reflects_database(client, monkeypatch, ready, code):
     monkeypatch.setattr(main, "database_is_ready", lambda _: ready)
-    assert client.get("/health/ready").status_code == code
+    response = client.get("/health/ready")
+    assert response.status_code == code
+    assert TEST_TOKEN not in response.text
 
 
 def test_valid_request_id_is_echoed_and_unsafe_one_replaced(client):
@@ -36,3 +43,4 @@ def test_unhandled_errors_do_not_leak_details(client, monkeypatch):
     response = client.get("/health/ready")
     assert response.status_code == 500
     assert "secret detail" not in response.text
+    assert TEST_TOKEN not in response.text

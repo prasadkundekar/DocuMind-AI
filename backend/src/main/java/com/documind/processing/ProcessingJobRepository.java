@@ -1,0 +1,226 @@
+package com.documind.processing;
+
+import java.time.Instant;
+import java.util.Collection;
+import java.util.Optional;
+import java.util.UUID;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+
+public interface ProcessingJobRepository extends JpaRepository<ProcessingJobEntity, UUID> {
+    Optional<ProcessingJobEntity> findByIdAndOwnerId(UUID id, UUID ownerId);
+
+    boolean existsByDocumentIdAndOwnerIdAndStateIn(
+            UUID documentId, UUID ownerId, Collection<ProcessingJobState> states);
+
+    /**
+     * Atomically claims the next eligible job using {@code FOR UPDATE SKIP LOCKED}, increments
+     * {@code attempts}, assigns a fresh monotonic {@code fencing_token} from
+     * {@code app.processing_fence_seq}, and sets lease timestamps using PostgreSQL's authoritative
+     * clock to eliminate worker-to-DB clock skew.
+     */
+    @Query(value = """
+            WITH candidate AS (
+                SELECT j.id
+                FROM app.processing_jobs j
+                WHERE j.state IN ('PENDING', 'RETRY_WAIT')
+                  AND j.attempts < j.max_attempts
+                  AND j.next_run_at <= now()
+                ORDER BY j.next_run_at ASC, j.created_at ASC
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+            ),
+            claimed AS (
+                UPDATE app.processing_jobs j
+                SET state = 'RUNNING',
+                    attempts = j.attempts + 1,
+                    fencing_token = nextval('app.processing_fence_seq'),
+                    lease_token = :leaseToken,
+                    locked_at = now(),
+                    lease_expires_at = now() + make_interval(secs => :leaseSeconds),
+                    updated_at = now()
+                FROM candidate c
+                WHERE j.id = c.id
+                RETURNING j.*
+            )
+            SELECT * FROM claimed
+            """, nativeQuery = true)
+    Optional<ProcessingJobEntity> claimNextJob(
+            @Param("leaseToken") UUID leaseToken,
+            @Param("leaseSeconds") int leaseSeconds);
+
+    /**
+     * Renews an active lease only while it is still unexpired ({@code lease_expires_at > now()}),
+     * preventing expired workers from resurrecting dead leases.
+     */
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query(value = """
+            UPDATE app.processing_jobs
+            SET lease_expires_at = now() + make_interval(secs => :leaseSeconds),
+                updated_at = now()
+            WHERE id = :jobId
+              AND owner_id = :ownerId
+              AND lease_token = :leaseToken
+              AND fencing_token = :fencingToken
+              AND state = 'RUNNING'
+              AND lease_expires_at > now()
+            """, nativeQuery = true)
+    int renewLease(
+            @Param("jobId") UUID jobId,
+            @Param("ownerId") UUID ownerId,
+            @Param("leaseToken") UUID leaseToken,
+            @Param("fencingToken") long fencingToken,
+            @Param("leaseSeconds") int leaseSeconds);
+
+    /** Fenced completion update: clears lease fields while retaining {@code fencing_token}. */
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query(value = """
+            UPDATE app.processing_jobs
+            SET state = 'COMPLETED',
+                lease_token = NULL,
+                locked_at = NULL,
+                lease_expires_at = NULL,
+                error_code = NULL,
+                last_error = NULL,
+                completed_at = :now,
+                updated_at = :now
+            WHERE id = :jobId
+              AND owner_id = :ownerId
+              AND lease_token = :leaseToken
+              AND fencing_token = :fencingToken
+              AND state = 'RUNNING'
+            """, nativeQuery = true)
+    int markCompleted(
+            @Param("jobId") UUID jobId,
+            @Param("ownerId") UUID ownerId,
+            @Param("leaseToken") UUID leaseToken,
+            @Param("fencingToken") long fencingToken,
+            @Param("now") Instant now);
+
+    /**
+     * Fenced retry scheduling enforcing the approved three-total-attempt backoff policy:
+     * attempt 1 retries after 30 seconds, attempt 2 retries after 120 seconds, and attempt 3
+     * must transition to {@code FAILED} via {@link #markFailed}.
+     */
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query(value = """
+            UPDATE app.processing_jobs
+            SET state = 'RETRY_WAIT',
+                lease_token = NULL,
+                locked_at = NULL,
+                lease_expires_at = NULL,
+                error_code = :errorCode,
+                last_error = :lastError,
+                next_run_at = CASE
+                    WHEN attempts = 1 THEN now() + interval '30 seconds'
+                    WHEN attempts = 2 THEN now() + interval '120 seconds'
+                END,
+                completed_at = NULL,
+                updated_at = :now
+            WHERE id = :jobId
+              AND owner_id = :ownerId
+              AND lease_token = :leaseToken
+              AND fencing_token = :fencingToken
+              AND state = 'RUNNING'
+              AND attempts < max_attempts
+              AND attempts IN (1, 2)
+            """, nativeQuery = true)
+    int markRetryWait(
+            @Param("jobId") UUID jobId,
+            @Param("ownerId") UUID ownerId,
+            @Param("leaseToken") UUID leaseToken,
+            @Param("fencingToken") long fencingToken,
+            @Param("errorCode") String errorCode,
+            @Param("lastError") String lastError,
+            @Param("now") Instant now);
+
+    /** Fenced terminal failure update: clears lease fields while retaining {@code fencing_token}. */
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query(value = """
+            UPDATE app.processing_jobs
+            SET state = 'FAILED',
+                lease_token = NULL,
+                locked_at = NULL,
+                lease_expires_at = NULL,
+                error_code = :errorCode,
+                last_error = :lastError,
+                completed_at = :now,
+                updated_at = :now
+            WHERE id = :jobId
+              AND owner_id = :ownerId
+              AND lease_token = :leaseToken
+              AND fencing_token = :fencingToken
+              AND state = 'RUNNING'
+            """, nativeQuery = true)
+    int markFailed(
+            @Param("jobId") UUID jobId,
+            @Param("ownerId") UUID ownerId,
+            @Param("leaseToken") UUID leaseToken,
+            @Param("fencingToken") long fencingToken,
+            @Param("errorCode") String errorCode,
+            @Param("lastError") String lastError,
+            @Param("now") Instant now);
+
+    /**
+     * Atomically reaps expired {@code RUNNING} leases across both {@code app.processing_jobs} and
+     * {@code app.documents} inside one statement using the approved three-total-attempt policy:
+     * attempt 1 retries after 30 seconds, attempt 2 retries after 120 seconds, and attempt 3 (or
+     * {@code attempts >= max_attempts}) transitions to terminal {@code FAILED}. Preserves
+     * {@code page_count} and never touches previously committed chunks in {@code ai.document_chunks}.
+     */
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query(value = """
+            WITH expired AS (
+                SELECT id, document_id, owner_id, attempts, max_attempts
+                FROM app.processing_jobs
+                WHERE state = 'RUNNING'
+                  AND lease_expires_at <= now()
+                FOR UPDATE SKIP LOCKED
+            ),
+            updated_jobs AS (
+                UPDATE app.processing_jobs j
+                SET state = CASE
+                        WHEN e.attempts < e.max_attempts AND e.attempts IN (1, 2) THEN 'RETRY_WAIT'
+                        ELSE 'FAILED'
+                    END,
+                    lease_token = NULL,
+                    locked_at = NULL,
+                    lease_expires_at = NULL,
+                    error_code = CASE
+                        WHEN e.attempts < e.max_attempts AND e.attempts IN (1, 2) THEN 'LEASE_EXPIRED'
+                        ELSE 'MAX_ATTEMPTS_EXCEEDED'
+                    END,
+                    last_error = CASE
+                        WHEN e.attempts < e.max_attempts AND e.attempts IN (1, 2)
+                            THEN 'Worker lease expired before completion.'
+                        ELSE 'Processing exceeded maximum retry attempts after worker lease expired.'
+                    END,
+                    next_run_at = CASE
+                        WHEN e.attempts < e.max_attempts AND e.attempts = 1 THEN now() + interval '30 seconds'
+                        WHEN e.attempts < e.max_attempts AND e.attempts = 2 THEN now() + interval '120 seconds'
+                        ELSE j.next_run_at
+                    END,
+                    completed_at = CASE
+                        WHEN e.attempts < e.max_attempts AND e.attempts IN (1, 2) THEN NULL
+                        ELSE now()
+                    END,
+                    updated_at = now()
+                FROM expired e
+                WHERE j.id = e.id
+                RETURNING j.document_id, j.owner_id, j.state
+            )
+            UPDATE app.documents d
+            SET status = CASE WHEN u.state = 'RETRY_WAIT' THEN 'UPLOADED' ELSE 'FAILED' END,
+                failure_reason = CASE
+                    WHEN u.state = 'RETRY_WAIT' THEN NULL
+                    ELSE 'Document processing failed after multiple attempts. You can retry processing.'
+                END,
+                updated_at = now()
+            FROM updated_jobs u
+            WHERE d.id = u.document_id AND d.owner_id = u.owner_id
+            """, nativeQuery = true)
+    int reapExpiredJobs();
+}
+
