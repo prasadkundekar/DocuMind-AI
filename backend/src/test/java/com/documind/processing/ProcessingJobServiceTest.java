@@ -28,11 +28,18 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
 import org.springframework.dao.DeadlockLoserDataAccessException;
 import org.springframework.data.jpa.repository.Query;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.SimpleTransactionStatus;
+import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionOperations;
 
 class ProcessingJobServiceTest {
@@ -151,6 +158,7 @@ class ProcessingJobServiceTest {
         when(jobRepo.peekExpiredJobCandidates(anyInt())).thenReturn(List.of(candidate(jobId, docId, ownerId)));
         when(docRepo.findByIdAndOwnerIdForUpdateSkipLocked(docId, ownerId)).thenReturn(Optional.of(readyDoc));
         when(jobRepo.lockExpiredRunningJobSkipLocked(jobId, docId, ownerId)).thenReturn(Optional.of(expiredReadyJob));
+        when(jobRepo.reapMarkFailed(eq(jobId), eq(ownerId), eq(leaseToken), eq(20L), anyString(), anyString(), eq(T1))).thenReturn(1);
         assertThat(service.reapExpiredJobs()).isEqualTo(1);
         assertThat(readyDoc.getStatus()).isEqualTo(DocumentStatus.READY);
         assertThat(readyDoc.getUpdatedAt()).isEqualTo(T0);
@@ -166,7 +174,7 @@ class ProcessingJobServiceTest {
         when(jobRepo.peekExpiredJobCandidates(anyInt())).thenReturn(List.of(candidate(jobId, docId, ownerId)));
         when(docRepo.findByIdAndOwnerIdForUpdateSkipLocked(docId, ownerId)).thenReturn(Optional.of(failedDoc));
         when(jobRepo.lockExpiredRunningJobSkipLocked(jobId, docId, ownerId)).thenReturn(Optional.of(expired));
-        when(jobRepo.markRetryWait(eq(jobId), eq(ownerId), eq(leaseToken), eq(21L), eq(ProcessingErrorCodes.LEASE_EXPIRED), anyString(), eq(T1)))
+        when(jobRepo.reapMarkRetryWait(eq(jobId), eq(ownerId), eq(leaseToken), eq(21L), eq(ProcessingErrorCodes.LEASE_EXPIRED), anyString(), eq(T1)))
                 .thenReturn(1);
 
         assertThat(service.reapExpiredJobs()).isEqualTo(1);
@@ -179,7 +187,7 @@ class ProcessingJobServiceTest {
         ProcessingJobEntity expired3 = job(jobId, docId, ownerId, ProcessingJobState.RUNNING, 3, 22L, leaseToken, null, null);
         when(docRepo.findByIdAndOwnerIdForUpdateSkipLocked(docId, ownerId)).thenReturn(Optional.of(procDoc));
         when(jobRepo.lockExpiredRunningJobSkipLocked(jobId, docId, ownerId)).thenReturn(Optional.of(expired3));
-        when(jobRepo.markFailed(eq(jobId), eq(ownerId), eq(leaseToken), eq(22L), eq(ProcessingErrorCodes.MAX_ATTEMPTS_EXCEEDED), anyString(), eq(T1)))
+        when(jobRepo.reapMarkFailed(eq(jobId), eq(ownerId), eq(leaseToken), eq(22L), eq(ProcessingErrorCodes.MAX_ATTEMPTS_EXCEEDED), anyString(), eq(T1)))
                 .thenReturn(1);
 
         assertThat(service.reapExpiredJobs()).isEqualTo(1);
@@ -270,18 +278,143 @@ class ProcessingJobServiceTest {
                 .contains("completed_at = NULL")
                 .contains("nextval('app.processing_fence_seq')");
 
+        Method renewLease = ProcessingJobRepository.class.getMethod(
+                "renewLease", UUID.class, UUID.class, UUID.class, long.class, int.class);
+        assertThat(renewLease.getAnnotation(Transactional.class)).isNotNull();
+        assertThat(renewLease.getAnnotation(Query.class).value())
+                .contains("lease_expires_at = clock_timestamp() + make_interval(secs => :leaseSeconds)")
+                .contains("updated_at = clock_timestamp()")
+                .contains("lease_expires_at > clock_timestamp()");
+
         Method recordNonRetry = ProcessingJobRepository.class.getMethod(
                 "recordNonRetryableError", UUID.class, UUID.class, UUID.class, long.class, String.class, String.class);
+        assertThat(recordNonRetry.getAnnotation(Transactional.class)).isNotNull();
         String fallbackSql = recordNonRetry.getAnnotation(Query.class).value();
         assertThat(fallbackSql).contains("owner_id = :ownerId")
                 .contains("lease_token = :leaseToken")
                 .contains("fencing_token = :fencingToken")
                 .contains("state = 'RUNNING'")
-                .contains("lease_expires_at > now()");
+                .contains("updated_at = clock_timestamp()")
+                .contains("lease_expires_at > clock_timestamp()");
+
+        // Live-worker outcome updates enforce DB wall-clock lease check (even after lock waits).
+        for (Method m : new Method[] {
+            ProcessingJobRepository.class.getMethod("markCompleted", UUID.class, UUID.class, UUID.class, long.class, Instant.class),
+            ProcessingJobRepository.class.getMethod("markRetryWait", UUID.class, UUID.class, UUID.class, long.class, String.class, String.class, Instant.class),
+            ProcessingJobRepository.class.getMethod("markFailed", UUID.class, UUID.class, UUID.class, long.class, String.class, String.class, Instant.class)
+        }) {
+            assertThat(m.getAnnotation(Query.class).value())
+                    .contains("state = 'RUNNING'")
+                    .contains("lease_expires_at > clock_timestamp()");
+        }
+
+        // Reaper-only lock & outcome queries use complementary current DB time (<= clock_timestamp()).
+        String lockExpiredSql = ProcessingJobRepository.class.getMethod(
+                        "lockExpiredRunningJobSkipLocked", UUID.class, UUID.class, UUID.class)
+                .getAnnotation(Query.class).value();
+        assertThat(lockExpiredSql).contains("lease_expires_at <= clock_timestamp()");
+
+        String reapRetrySql = ProcessingJobRepository.class.getMethod(
+                        "reapMarkRetryWait", UUID.class, UUID.class, UUID.class, long.class, String.class, String.class, Instant.class)
+                .getAnnotation(Query.class).value();
+        assertThat(reapRetrySql)
+                .contains("lease_expires_at <= clock_timestamp()")
+                .contains("attempts < max_attempts")
+                .contains("attempts IN (1, 2)")
+                .contains("WHEN attempts = 1 THEN now() + interval '30 seconds'")
+                .contains("WHEN attempts = 2 THEN now() + interval '120 seconds'");
+
+        String reapFailSql = ProcessingJobRepository.class.getMethod(
+                        "reapMarkFailed", UUID.class, UUID.class, UUID.class, long.class, String.class, String.class, Instant.class)
+                .getAnnotation(Query.class).value();
+        assertThat(reapFailSql)
+                .contains("lease_expires_at <= clock_timestamp()")
+                .contains("state = 'FAILED'");
 
         Method lockDocSkip = DocumentRepository.class.getMethod(
                 "findByIdAndOwnerIdForUpdateSkipLocked", UUID.class, UUID.class);
         assertThat(lockDocSkip.getAnnotation(Query.class).value()).contains("FOR UPDATE SKIP LOCKED");
+    }
+
+    @Test
+    void renewLeaseAndFallbackExecuteInsideExplicitTransactionBoundaries() throws Exception {
+        AtomicInteger txExecutions = new AtomicInteger();
+        TransactionOperations trackingTx = new TransactionOperations() {
+            @Override
+            public <T> T execute(TransactionCallback<T> action) {
+                txExecutions.incrementAndGet();
+                return action.doInTransaction(new SimpleTransactionStatus());
+            }
+        };
+        ProcessingJobService txService = new ProcessingJobService(
+                jobRepo, docRepo, colRepo, trackingTx, props, Clock.fixed(T1, ZoneOffset.UTC), () -> 0L);
+
+        when(jobRepo.renewLease(jobId, ownerId, leaseToken, 30L, 120)).thenReturn(1);
+        assertThat(txService.renewLease(claimed(1, 3, 30L))).isEqualTo(1);
+        assertThat(txExecutions.get()).isEqualTo(1);
+
+        DocumentEntity procDoc = doc(docId, ownerId, DocumentStatus.PROCESSING, 2);
+        when(docRepo.findByIdAndOwnerIdForUpdate(docId, ownerId)).thenReturn(Optional.of(procDoc));
+        when(jobRepo.markFailed(eq(jobId), eq(ownerId), eq(leaseToken), eq(30L), anyString(), anyString(), eq(T1)))
+                .thenThrow(new DeadlockLoserDataAccessException("deadlock", null));
+        when(jobRepo.recordNonRetryableError(eq(jobId), eq(ownerId), eq(leaseToken), eq(30L), eq(ProcessingErrorCodes.AI_AUTH_ERROR), anyString()))
+                .thenReturn(1);
+
+        int beforeFallback = txExecutions.get();
+        assertThat(txService.recordNonRetryableFailure(claimed(1, 3, 30L), ProcessingErrorCodes.AI_AUTH_ERROR, "auth", null))
+                .isFalse();
+        // 6 two-table attempts (initial + 5 retries) + 1 single-table fallback tx = 7 executions.
+        assertThat(txExecutions.get() - beforeFallback).isEqualTo(ProcessingJobService.FAIL_RETRY_BACKOFF_MS.length + 2);
+    }
+
+    @Test
+    void finishedValidGuardPersistsStorageAndNotFoundFailuresWhileLostShutdownAndExpiredBlock() throws Exception {
+        ScheduledExecutorService sched = Executors.newSingleThreadScheduledExecutor();
+        try {
+            AtomicLong nano = new AtomicLong(0L);
+            LeaseGuard finishedValid = new LeaseGuard(
+                    jobId, sched, Duration.ofSeconds(110), nano::get, () -> {}, 0L);
+            assertThat(finishedValid.tryFinish()).isTrue();
+
+            DocumentEntity procDoc = doc(docId, ownerId, DocumentStatus.PROCESSING, 3);
+            when(docRepo.findByIdAndOwnerId(docId, ownerId)).thenReturn(Optional.of(procDoc));
+            when(docRepo.findByIdAndOwnerIdForUpdate(docId, ownerId)).thenReturn(Optional.of(procDoc));
+            when(jobRepo.markFailed(eq(jobId), eq(ownerId), eq(leaseToken), eq(40L), eq(ProcessingErrorCodes.INTEGRITY_MISMATCH), anyString(), eq(T1)))
+                    .thenReturn(1);
+
+            service.handleAiDocumentNotFound(claimed(1, 3, 40L), finishedValid);
+            assertThat(procDoc.getStatus()).isEqualTo(DocumentStatus.FAILED);
+
+            // Delayed/expired outcome (DB rejects with 0 rows) never mutates document.
+            DocumentEntity delayedDoc = doc(docId, ownerId, DocumentStatus.PROCESSING, 3);
+            when(docRepo.findByIdAndOwnerIdForUpdate(docId, ownerId)).thenReturn(Optional.of(delayedDoc));
+            when(jobRepo.markCompleted(eq(jobId), eq(ownerId), eq(leaseToken), eq(41L), eq(T1))).thenReturn(0);
+            when(jobRepo.markRetryWait(eq(jobId), eq(ownerId), eq(leaseToken), eq(41L), anyString(), anyString(), eq(T1))).thenReturn(0);
+            when(jobRepo.markFailed(eq(jobId), eq(ownerId), eq(leaseToken), eq(41L), anyString(), anyString(), eq(T1))).thenReturn(0);
+            assertThat(service.completeJob(claimed(1, 3, 41L), 9)).isFalse();
+            assertThat(service.recordRetryableFailure(claimed(1, 3, 41L), ProcessingErrorCodes.AI_SERVICE_ERROR, "x")).isFalse();
+            assertThat(service.recordNonRetryableFailure(claimed(1, 3, 41L), ProcessingErrorCodes.STORAGE_ERROR, "x", finishedValid)).isFalse();
+            assertThat(delayedDoc.getStatus()).isEqualTo(DocumentStatus.PROCESSING);
+            verify(docRepo, never()).saveAndFlush(delayedDoc);
+
+            // Expired local guard blocks persistence without touching DB.
+            nano.set(Duration.ofSeconds(111).toNanos());
+            assertThat(service.recordNonRetryableFailure(claimed(1, 3, 42L), ProcessingErrorCodes.STORAGE_ERROR, "x", finishedValid))
+                    .isFalse();
+            verify(jobRepo, never()).markFailed(eq(jobId), eq(ownerId), eq(leaseToken), eq(42L), anyString(), anyString(), any());
+
+            // Shutdown after finish blocks persistence without touching DB.
+            AtomicLong nano2 = new AtomicLong(0L);
+            LeaseGuard shutdownGuard = new LeaseGuard(
+                    jobId, sched, Duration.ofSeconds(110), nano2::get, () -> {}, 0L);
+            assertThat(shutdownGuard.tryFinish()).isTrue();
+            shutdownGuard.onShutdown();
+            assertThat(service.recordNonRetryableFailure(claimed(1, 3, 43L), ProcessingErrorCodes.STORAGE_ERROR, "x", shutdownGuard))
+                    .isFalse();
+            verify(jobRepo, never()).markFailed(eq(jobId), eq(ownerId), eq(leaseToken), eq(43L), anyString(), anyString(), any());
+        } finally {
+            sched.shutdownNow();
+        }
     }
 
     private ProcessingJobService.ClaimedJob claimed(int attempts, int maxAttempts, long fence) {

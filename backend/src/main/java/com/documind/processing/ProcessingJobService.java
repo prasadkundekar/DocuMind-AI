@@ -197,11 +197,12 @@ public class ProcessingJobService {
         };
     }
 
-    /** Single-table leaf update; cannot AB-BA deadlock with {@code app.documents}. */
+    /** Single-table leaf update inside an explicit transaction; cannot AB-BA deadlock with {@code app.documents}. */
     public int renewLease(ClaimedJob job) {
         int leaseSeconds = (int) Math.max(1L, properties.leaseDuration().toSeconds());
-        return processingJobs.renewLease(
-                job.jobId(), job.ownerId(), job.leaseToken(), job.fencingToken(), leaseSeconds);
+        Integer updated = transactions.execute(status -> processingJobs.renewLease(
+                job.jobId(), job.ownerId(), job.leaseToken(), job.fencingToken(), leaseSeconds));
+        return updated == null ? 0 : updated;
     }
 
     /** Fenced completion under parent-first lock order: {@code app.documents} -> {@code app.processing_jobs}. */
@@ -293,7 +294,7 @@ public class ProcessingJobService {
         String internalMessage = (safeLastError == null || safeLastError.isBlank()) ? userMessage : safeLastError;
 
         for (int attempt = 0; attempt <= FAIL_RETRY_BACKOFF_MS.length; attempt++) {
-            if (leaseGuard != null && !leaseGuard.isActive()) {
+            if (leaseGuard != null && !leaseGuard.canPersistOutcome()) {
                 return false;
             }
             try {
@@ -334,16 +335,16 @@ public class ProcessingJobService {
         }
 
         // Single-table fenced durability fallback so reapExpiredJobs() terminates as FAILED (never RETRY_WAIT).
-        if (ProcessingErrorCodes.isNonRetryable(errorCode) && (leaseGuard == null || leaseGuard.isActive())) {
+        if (ProcessingErrorCodes.isNonRetryable(errorCode) && (leaseGuard == null || leaseGuard.canPersistOutcome())) {
             try {
-                int recorded = processingJobs.recordNonRetryableError(
+                Integer recorded = transactions.execute(status -> processingJobs.recordNonRetryableError(
                         job.jobId(),
                         job.ownerId(),
                         job.leaseToken(),
                         job.fencingToken(),
                         errorCode,
-                        internalMessage);
-                if (recorded == 1) {
+                        internalMessage));
+                if (recorded != null && recorded == 1) {
                     log.warn(
                             "Recorded fenced non-retryable error_code={} on jobId={} for reaper finalization",
                             errorCode,
@@ -423,7 +424,7 @@ public class ProcessingJobService {
             String preservedError = (job.getLastError() == null || job.getLastError().isBlank())
                     ? ProcessingErrorCodes.safeUserMessage(currentErrorCode)
                     : job.getLastError();
-            int updated = processingJobs.markFailed(
+            int updated = processingJobs.reapMarkFailed(
                     jobId, ownerId, lease, fence, currentErrorCode, preservedError, now);
             if (updated == 1) {
                 applyTerminalFailureToDocument(doc, ProcessingErrorCodes.safeUserMessage(currentErrorCode), now);
@@ -433,7 +434,7 @@ public class ProcessingJobService {
         }
 
         if (job.getAttempts() < job.getMaxAttempts() && (job.getAttempts() == 1 || job.getAttempts() == 2)) {
-            int updated = processingJobs.markRetryWait(
+            int updated = processingJobs.reapMarkRetryWait(
                     jobId,
                     ownerId,
                     lease,
@@ -452,7 +453,7 @@ public class ProcessingJobService {
             return false;
         }
 
-        int updated = processingJobs.markFailed(
+        int updated = processingJobs.reapMarkFailed(
                 jobId,
                 ownerId,
                 lease,

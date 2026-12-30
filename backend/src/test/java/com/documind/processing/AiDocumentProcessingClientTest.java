@@ -133,6 +133,22 @@ class AiDocumentProcessingClientTest {
         nextResponse.set("{\"code\":\"DOCUMENT_NOT_FOUND\"}");
         var r404 = (AiProcessingResult.Failure) client.interpretResponse(req, client.sendProcessRequest(req).join());
         assertThat(r404.category()).isEqualTo(AiProcessingResult.FailureCategory.NOT_FOUND);
+        assertThat(r404.errorCode()).isEqualTo("DOCUMENT_NOT_FOUND");
+
+        // Unexpected 404 responses (wrong route, proxy error, missing/other code) must be RETRYABLE service errors.
+        for (String unexpected404Body : new String[] {
+            "{\"detail\":\"Not Found\"}",
+            "",
+            "<html><body>404 Not Found</body></html>",
+            "{\"code\":\"ROUTE_NOT_FOUND\"}"
+        }) {
+            nextStatus.set(404);
+            nextResponse.set(unexpected404Body);
+            var rUnexpected = (AiProcessingResult.Failure) client.interpretResponse(req, client.sendProcessRequest(req).join());
+            assertThat(rUnexpected.category()).isEqualTo(AiProcessingResult.FailureCategory.RETRYABLE);
+            assertThat(rUnexpected.httpStatus()).isEqualTo(404);
+            assertThat(rUnexpected.errorCode()).isEqualTo(ProcessingErrorCodes.AI_SERVICE_ERROR);
+        }
 
         nextStatus.set(422);
         nextResponse.set("{\"code\":\"CORRUPT_DOCUMENT\"}");

@@ -286,7 +286,7 @@ public class ProcessingWorker implements SmartLifecycle {
                                 job,
                                 failure.errorCode(),
                                 ProcessingErrorCodes.safeUserMessage(failure.errorCode()),
-                                null);
+                                guard);
                     case RETRYABLE ->
                         jobService.recordRetryableFailure(
                                 job,

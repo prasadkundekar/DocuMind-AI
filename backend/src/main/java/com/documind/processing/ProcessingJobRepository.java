@@ -9,6 +9,7 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
+import org.springframework.transaction.annotation.Transactional;
 
 public interface ProcessingJobRepository extends JpaRepository<ProcessingJobEntity, UUID> {
     interface JobCandidateProjection {
@@ -92,7 +93,8 @@ public interface ProcessingJobRepository extends JpaRepository<ProcessingJobEnti
 
     /**
      * Re-locks and re-validates an expired {@code RUNNING} job AFTER the caller has already locked
-     * {@code app.documents} (strict parent -> child lock order).
+     * {@code app.documents} (strict parent -> child lock order). Uses {@code clock_timestamp()} so
+     * a reaper transaction that started before expiry still sees leases expired by current DB time.
      */
     @Query(value = """
             SELECT *
@@ -101,7 +103,7 @@ public interface ProcessingJobRepository extends JpaRepository<ProcessingJobEnti
               AND document_id = :documentId
               AND owner_id = :ownerId
               AND state = 'RUNNING'
-              AND lease_expires_at <= now()
+              AND lease_expires_at <= clock_timestamp()
             FOR UPDATE SKIP LOCKED
             """, nativeQuery = true)
     Optional<ProcessingJobEntity> lockExpiredRunningJobSkipLocked(
@@ -111,20 +113,23 @@ public interface ProcessingJobRepository extends JpaRepository<ProcessingJobEnti
 
     /**
      * Single-table fenced durability fallback for non-retryable errors. Cannot AB-BA deadlock
-     * with {@code app.documents}, never overwrites a superseded attempt, and refuses expired leases.
+     * with {@code app.documents}, never overwrites a superseded attempt, refuses leases expired
+     * by current DB wall-clock time ({@code clock_timestamp()}) even after row-lock waits, and
+     * stamps {@code updated_at} with the actual wall-clock write time.
      */
+    @Transactional
     @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query(value = """
             UPDATE app.processing_jobs
             SET error_code = :errorCode,
                 last_error = :lastError,
-                updated_at = now()
+                updated_at = clock_timestamp()
             WHERE id = :jobId
               AND owner_id = :ownerId
               AND lease_token = :leaseToken
               AND fencing_token = :fencingToken
               AND state = 'RUNNING'
-              AND lease_expires_at > now()
+              AND lease_expires_at > clock_timestamp()
             """, nativeQuery = true)
     int recordNonRetryableError(
             @Param("jobId") UUID jobId,
@@ -171,20 +176,24 @@ public interface ProcessingJobRepository extends JpaRepository<ProcessingJobEnti
             @Param("leaseSeconds") int leaseSeconds);
 
     /**
-     * Renews an active lease only while it is still unexpired ({@code lease_expires_at > now()}),
-     * preventing expired workers from resurrecting dead leases.
+     * Renews an active lease only while it is still unexpired under current DB wall-clock time
+     * ({@code lease_expires_at > clock_timestamp()}), and extends {@code lease_expires_at} and
+     * {@code updated_at} from {@code clock_timestamp()} so the new DB lease window always reflects
+     * actual renewal time (even inside long transactions or after row-lock waits) and never falls
+     * behind the worker's monotonic {@code tBeforeRenew + (leaseDuration - safetyMargin)} guard.
      */
+    @Transactional
     @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query(value = """
             UPDATE app.processing_jobs
-            SET lease_expires_at = now() + make_interval(secs => :leaseSeconds),
-                updated_at = now()
+            SET lease_expires_at = clock_timestamp() + make_interval(secs => :leaseSeconds),
+                updated_at = clock_timestamp()
             WHERE id = :jobId
               AND owner_id = :ownerId
               AND lease_token = :leaseToken
               AND fencing_token = :fencingToken
               AND state = 'RUNNING'
-              AND lease_expires_at > now()
+              AND lease_expires_at > clock_timestamp()
             """, nativeQuery = true)
     int renewLease(
             @Param("jobId") UUID jobId,
@@ -193,7 +202,10 @@ public interface ProcessingJobRepository extends JpaRepository<ProcessingJobEnti
             @Param("fencingToken") long fencingToken,
             @Param("leaseSeconds") int leaseSeconds);
 
-    /** Fenced completion update: clears lease fields while retaining {@code fencing_token}. */
+    /**
+     * Fenced completion update for live workers: clears lease fields while retaining
+     * {@code fencing_token}, and rejects leases expired by wall-clock time even after lock waits.
+     */
     @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query(value = """
             UPDATE app.processing_jobs
@@ -210,6 +222,7 @@ public interface ProcessingJobRepository extends JpaRepository<ProcessingJobEnti
               AND lease_token = :leaseToken
               AND fencing_token = :fencingToken
               AND state = 'RUNNING'
+              AND lease_expires_at > clock_timestamp()
             """, nativeQuery = true)
     int markCompleted(
             @Param("jobId") UUID jobId,
@@ -219,9 +232,9 @@ public interface ProcessingJobRepository extends JpaRepository<ProcessingJobEnti
             @Param("now") Instant now);
 
     /**
-     * Fenced retry scheduling enforcing the approved three-total-attempt backoff policy:
-     * attempt 1 retries after 30 seconds, attempt 2 retries after 120 seconds, and attempt 3
-     * must transition to {@code FAILED} via {@link #markFailed}.
+     * Fenced retry scheduling for live workers enforcing the approved three-total-attempt backoff
+     * policy: attempt 1 retries after 30 seconds, attempt 2 retries after 120 seconds, and attempt 3
+     * must transition to {@code FAILED} via {@link #markFailed}. Rejects expired leases.
      */
     @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query(value = """
@@ -243,6 +256,7 @@ public interface ProcessingJobRepository extends JpaRepository<ProcessingJobEnti
               AND lease_token = :leaseToken
               AND fencing_token = :fencingToken
               AND state = 'RUNNING'
+              AND lease_expires_at > clock_timestamp()
               AND attempts < max_attempts
               AND attempts IN (1, 2)
             """, nativeQuery = true)
@@ -255,7 +269,10 @@ public interface ProcessingJobRepository extends JpaRepository<ProcessingJobEnti
             @Param("lastError") String lastError,
             @Param("now") Instant now);
 
-    /** Fenced terminal failure update: clears lease fields while retaining {@code fencing_token}. */
+    /**
+     * Fenced terminal failure update for live workers: clears lease fields while retaining
+     * {@code fencing_token}, and rejects leases expired by wall-clock time even after lock waits.
+     */
     @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query(value = """
             UPDATE app.processing_jobs
@@ -272,8 +289,78 @@ public interface ProcessingJobRepository extends JpaRepository<ProcessingJobEnti
               AND lease_token = :leaseToken
               AND fencing_token = :fencingToken
               AND state = 'RUNNING'
+              AND lease_expires_at > clock_timestamp()
             """, nativeQuery = true)
     int markFailed(
+            @Param("jobId") UUID jobId,
+            @Param("ownerId") UUID ownerId,
+            @Param("leaseToken") UUID leaseToken,
+            @Param("fencingToken") long fencingToken,
+            @Param("errorCode") String errorCode,
+            @Param("lastError") String lastError,
+            @Param("now") Instant now);
+
+    /**
+     * Reaper-only fenced retry scheduling for expired leases ({@code lease_expires_at <= clock_timestamp()}).
+     * Complementary with live-worker {@link #markRetryWait} ({@code > clock_timestamp()}).
+     */
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query(value = """
+            UPDATE app.processing_jobs
+            SET state = 'RETRY_WAIT',
+                lease_token = NULL,
+                locked_at = NULL,
+                lease_expires_at = NULL,
+                error_code = :errorCode,
+                last_error = :lastError,
+                next_run_at = CASE
+                    WHEN attempts = 1 THEN now() + interval '30 seconds'
+                    WHEN attempts = 2 THEN now() + interval '120 seconds'
+                END,
+                completed_at = NULL,
+                updated_at = :now
+            WHERE id = :jobId
+              AND owner_id = :ownerId
+              AND lease_token = :leaseToken
+              AND fencing_token = :fencingToken
+              AND state = 'RUNNING'
+              AND lease_expires_at <= clock_timestamp()
+              AND attempts < max_attempts
+              AND attempts IN (1, 2)
+            """, nativeQuery = true)
+    int reapMarkRetryWait(
+            @Param("jobId") UUID jobId,
+            @Param("ownerId") UUID ownerId,
+            @Param("leaseToken") UUID leaseToken,
+            @Param("fencingToken") long fencingToken,
+            @Param("errorCode") String errorCode,
+            @Param("lastError") String lastError,
+            @Param("now") Instant now);
+
+    /**
+     * Reaper-only fenced terminal failure update for expired leases
+     * ({@code lease_expires_at <= clock_timestamp()}). Complementary with live-worker
+     * {@link #markFailed} ({@code > clock_timestamp()}).
+     */
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query(value = """
+            UPDATE app.processing_jobs
+            SET state = 'FAILED',
+                lease_token = NULL,
+                locked_at = NULL,
+                lease_expires_at = NULL,
+                error_code = :errorCode,
+                last_error = :lastError,
+                completed_at = :now,
+                updated_at = :now
+            WHERE id = :jobId
+              AND owner_id = :ownerId
+              AND lease_token = :leaseToken
+              AND fencing_token = :fencingToken
+              AND state = 'RUNNING'
+              AND lease_expires_at <= clock_timestamp()
+            """, nativeQuery = true)
+    int reapMarkFailed(
             @Param("jobId") UUID jobId,
             @Param("ownerId") UUID ownerId,
             @Param("leaseToken") UUID leaseToken,

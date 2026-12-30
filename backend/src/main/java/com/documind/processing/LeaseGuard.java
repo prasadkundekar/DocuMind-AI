@@ -39,6 +39,8 @@ final class LeaseGuard {
 
     private Phase phase = Phase.ACTIVE;
     private long generation = 1L;
+    private long currentDeadlineNanos;
+    private boolean shutdownRequested;
     private ScheduledFuture<?> currentExpiryTimer;
     private ScheduledFuture<?> heartbeatTask;
     private CompletableFuture<?> activeHttpFuture;
@@ -68,8 +70,10 @@ final class LeaseGuard {
 
     private void armInitialExpiry(long tBeforeClaimNanos) {
         long remainingNanos = remainingNanos(tBeforeClaimNanos);
+        long deadlineNanos = nanoClock.getAsLong() + remainingNanos;
         boolean expiredImmediately = false;
         synchronized (lock) {
+            currentDeadlineNanos = deadlineNanos;
             if (remainingNanos <= 0L) {
                 phase = Phase.LEASE_LOST;
                 expiredImmediately = true;
@@ -133,6 +137,7 @@ final class LeaseGuard {
     /** Advances lease generation and atomically swaps the one-shot expiry guard after a successful DB renewal. */
     void onRenewSuccess(long tBeforeRenewNanos) {
         long remainingNanos = remainingNanos(tBeforeRenewNanos);
+        long deadlineNanos = nanoClock.getAsLong() + remainingNanos;
         ScheduledFuture<?> oldTimer = null;
         ScheduledFuture<?> hbToCancel = null;
         CompletableFuture<?> httpToCancel = null;
@@ -144,6 +149,7 @@ final class LeaseGuard {
             }
             oldTimer = currentExpiryTimer;
             currentExpiryTimer = null;
+            currentDeadlineNanos = deadlineNanos;
             if (remainingNanos <= 0L) {
                 phase = Phase.LEASE_LOST;
                 hbToCancel = heartbeatTask;
@@ -239,12 +245,13 @@ final class LeaseGuard {
         return true;
     }
 
-    /** Atomically transitions ACTIVE -> SHUTTING_DOWN and cancels timers and in-flight HTTP. */
+    /** Atomically marks shutdown requested and cancels timers and in-flight HTTP when ACTIVE. */
     void onShutdown() {
         ScheduledFuture<?> timerToCancel;
         ScheduledFuture<?> hbToCancel;
         CompletableFuture<?> httpToCancel;
         synchronized (lock) {
+            shutdownRequested = true;
             if (phase != Phase.ACTIVE) {
                 return;
             }
@@ -278,6 +285,19 @@ final class LeaseGuard {
     boolean isActive() {
         synchronized (lock) {
             return phase == Phase.ACTIVE;
+        }
+    }
+
+    /**
+     * Returns {@code true} only when this execution has NOT lost its lease, shutdown has NOT been
+     * requested, and the local monotonic lease safety deadline has not yet elapsed. Permits
+     * outcome persistence immediately after {@link #tryFinish()} transitions {@code ACTIVE -> FINISHED}.
+     */
+    boolean canPersistOutcome() {
+        synchronized (lock) {
+            return (phase == Phase.ACTIVE || phase == Phase.FINISHED)
+                    && !shutdownRequested
+                    && (nanoClock.getAsLong() - currentDeadlineNanos) < 0L;
         }
     }
 

@@ -122,10 +122,21 @@ public class AiDocumentProcessingClient {
                         401,
                         ProcessingErrorCodes.AI_AUTH_ERROR);
             }
-            case 404 -> new AiProcessingResult.Failure(
-                    AiProcessingResult.FailureCategory.NOT_FOUND,
-                    404,
-                    "DOCUMENT_NOT_FOUND");
+            case 404 -> {
+                if ("DOCUMENT_NOT_FOUND".equals(code)) {
+                    yield new AiProcessingResult.Failure(
+                            AiProcessingResult.FailureCategory.NOT_FOUND,
+                            404,
+                            "DOCUMENT_NOT_FOUND");
+                }
+                log.error(
+                        "AI service returned unexpected HTTP 404 without DOCUMENT_NOT_FOUND code (documentId={}); treating as retryable service error",
+                        req.documentId());
+                yield new AiProcessingResult.Failure(
+                        AiProcessingResult.FailureCategory.RETRYABLE,
+                        404,
+                        ProcessingErrorCodes.AI_SERVICE_ERROR);
+            }
             case 409 -> {
                 if ("STALE_FENCING_TOKEN".equals(code)) {
                     yield new AiProcessingResult.Failure(

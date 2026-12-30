@@ -101,7 +101,70 @@ class LeaseGuardTest {
 
         guard.onRenewSuccess(0L); // elapsed 120s >= 110s guard
         assertThat(guard.phase()).isEqualTo(LeaseGuard.Phase.LEASE_LOST);
+        assertThat(guard.canPersistOutcome()).isFalse();
         assertThat(http.isCancelled()).isTrue();
+    }
+
+    @Test
+    void delayedRenewalBoundsLocalDeadlineFromTBeforeRenewNeverFromReturnTime() {
+        // L=120s, safetyMargin=10s -> localGuardDelay=110s.
+        // Renewal started at t=30s and returned at t=115s after an 85s contention delay.
+        // Worker deadline MUST be tBeforeRenew + 110s = 140s (25s left), NEVER 115s + 110s = 225s.
+        AtomicLong clock = new AtomicLong(0L);
+        LeaseGuard guard = new LeaseGuard(UUID.randomUUID(), scheduler, Duration.ofSeconds(110), clock::get, () -> {}, 0L);
+
+        long tBeforeRenew = Duration.ofSeconds(30).toNanos();
+        clock.set(Duration.ofSeconds(115).toNanos());
+        guard.onRenewSuccess(tBeforeRenew);
+
+        assertThat(guard.phase()).isEqualTo(LeaseGuard.Phase.ACTIVE);
+        assertThat(guard.generation()).isEqualTo(2L);
+
+        // Just before 140s (139s): still valid (strictly before both 150s and 235s DB expiry).
+        clock.set(Duration.ofSeconds(139).toNanos());
+        assertThat(guard.canPersistOutcome()).isTrue();
+
+        // At 140s: local deadline reached, outcome persistence blocked.
+        clock.set(Duration.ofSeconds(140).toNanos());
+        assertThat(guard.canPersistOutcome()).isFalse();
+    }
+
+    @Test
+    void canPersistOutcomePermitsValidFinishedLeaseAndBlocksLostShutdownAndExpired() {
+        AtomicLong clock = new AtomicLong(0L);
+        LeaseGuard finishedValid = new LeaseGuard(
+                UUID.randomUUID(), scheduler, Duration.ofSeconds(110), clock::get, () -> {}, 0L);
+        assertThat(finishedValid.canPersistOutcome()).isTrue();
+        assertThat(finishedValid.tryFinish()).isTrue();
+        assertThat(finishedValid.isActive()).isFalse();
+        assertThat(finishedValid.canPersistOutcome()).isTrue();
+
+        // Shutdown requested after tryFinish() stops subsequent retry/fallback persistence
+        finishedValid.onShutdown();
+        assertThat(finishedValid.phase()).isEqualTo(LeaseGuard.Phase.FINISHED);
+        assertThat(finishedValid.canPersistOutcome()).isFalse();
+
+        // Past local monotonic deadline blocks persistence even when phase is FINISHED
+        AtomicLong clock2 = new AtomicLong(0L);
+        LeaseGuard finishedExpired = new LeaseGuard(
+                UUID.randomUUID(), scheduler, Duration.ofSeconds(10), clock2::get, () -> {}, 0L);
+        assertThat(finishedExpired.tryFinish()).isTrue();
+        clock2.set(Duration.ofSeconds(10).toNanos());
+        assertThat(finishedExpired.canPersistOutcome()).isFalse();
+
+        // Lease loss before finish blocks persistence
+        LeaseGuard lost = new LeaseGuard(
+                UUID.randomUUID(), scheduler, Duration.ofSeconds(110), clock::get, () -> {}, 0L);
+        lost.onRenewReturnedZero();
+        assertThat(lost.tryFinish()).isFalse();
+        assertThat(lost.canPersistOutcome()).isFalse();
+
+        // Shutdown before finish blocks persistence
+        LeaseGuard shuttingDown = new LeaseGuard(
+                UUID.randomUUID(), scheduler, Duration.ofSeconds(110), clock::get, () -> {}, 0L);
+        shuttingDown.onShutdown();
+        assertThat(shuttingDown.tryFinish()).isFalse();
+        assertThat(shuttingDown.canPersistOutcome()).isFalse();
     }
 }
 

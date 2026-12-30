@@ -64,7 +64,7 @@ class ProcessingMigrationAndRepositoryContractTest {
                 .contains("owner_id = :ownerId")
                 .contains("lease_token = :leaseToken")
                 .contains("fencing_token = :fencingToken")
-                .contains("lease_expires_at > now()");
+                .contains("lease_expires_at > clock_timestamp()");
 
         String completeSql = queryOf("markCompleted", UUID.class, UUID.class, UUID.class, long.class, Instant.class);
         assertThat(completeSql)
